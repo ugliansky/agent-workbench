@@ -1,0 +1,2 @@
+cryptography>=41.0.7
+markdown-it-py>=3.0,<5

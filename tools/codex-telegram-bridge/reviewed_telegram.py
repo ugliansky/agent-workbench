@@ -1,0 +1,823 @@
+"""Locally supervised Telegram text exchanges with an ephemeral Codex thread."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import getpass
+import os
+from pathlib import Path
+import secrets
+import select
+import sys
+import time
+
+from app_server import AppServer, ProtocolError, DEVELOPMENT_NETWORK_HOSTS
+from binding import BindingError, BindingStore, ChatBinding
+from bridge import ApprovalNotice, Bridge, Message, MockAdapter, render
+from telegram_format import telegram_text
+from chat_automation import DirectBusinessMessage, DirectMessageError, direct_business_message, require_direct_business_message
+from check_telegram_bot import (BotCheckError, TelegramRequestError, _connection_identity, _connection_status, _post, _request,
+                                check_bot, check_bot_identity, read_bot_token)
+
+
+_UPDATE_TYPES = ["business_connection", "business_message", "edited_business_message", "deleted_business_messages"]
+_SESSION_SECONDS = 300
+_STOP_POLL_SECONDS = 1
+_TYPING_DELAY_SECONDS = 1.5
+_TYPING_INTERVAL_SECONDS = 3.5
+_CONTROL_COMMANDS = {"/stop", "/status", "/quit"}
+_UNSUPPORTED_MEDIA_REPLY = "Медиа пока не поддерживаются. Отправь текстовое сообщение."
+_DIALOG_TEST_CASES = {
+    "привет": "Привет!",
+    "сколько будет 2 + 2?": "4",
+    "как дела?": "Всё работает!",
+}
+_DIALOG_TEST_HELP = "Тест диалога. Попробуй: Привет; Сколько будет 2 + 2?; Как дела?"
+_APPROVAL_MESSAGES = {
+    ("file", "pending"): "Codex: требуется локальное согласование изменения файла. Просмотр изменений — в локальном терминале. /stop отменяет текущий ход.",
+    ("file", "approved"): "Codex: изменение файла согласовано локально.",
+    ("file", "cancelled"): "Codex: изменение файла отменено локально.",
+    ("file", "resolved"): "Codex: запрос на согласование изменения файла закрыт.",
+    ("file", "declined"): "Codex: запрос на изменение файла отклонён текущей политикой.",
+    ("command", "declined"): "Codex запросил согласование команды. Мост отклонил запрос на дополнительные разрешения.",
+    ("permissions", "declined"): "Codex: запрошено расширение разрешений. Текущая политика его отклонила.",
+}
+
+
+class OperatorStopped(BotCheckError):
+    def __init__(self, update_id, message_id=None):
+        super().__init__("Telegram operator stopped the current turn.")
+        self.update_id = update_id
+        self.message_id = message_id
+
+
+class OperatorFinished(BotCheckError):
+    pass
+
+
+class StatusRequested(BotCheckError):
+    def __init__(self, update_id, message_id=None):
+        super().__init__("Telegram operator requested session status.")
+        self.update_id = update_id
+        self.message_id = message_id
+
+
+class TurnInterrupted(BotCheckError):
+    pass
+
+
+def _validate_prompt_text(prompt):
+    if not prompt.strip() or len(prompt) > 4096:
+        raise BotCheckError("Request is empty or oversized")
+
+
+def _follow_up_text(text):
+    if text.strip() == "/prompt":
+        return ""
+    command = text.lstrip()
+    return command[8:] if command.startswith("/prompt ") else text
+
+
+def find_request(updates, marker: str) -> DirectBusinessMessage | None:
+    if not isinstance(updates, list) or len(updates) >= 100:
+        raise BotCheckError("Telegram update queue is ambiguous or full")
+    matches = set()
+    for update in updates:
+        if not isinstance(update, dict):
+            continue
+        raw = update.get("business_message")
+        if not isinstance(raw, dict) or not isinstance(raw.get("text"), str):
+            continue
+        if not raw["text"].startswith(marker + " "):
+            continue
+        # A fresh unpredictable challenge and a monotonic local deadline establish
+        # freshness independently of clock differences between Telegram and the host.
+        try:
+            candidate = require_direct_business_message(update)
+        except DirectMessageError as error:
+            raise BotCheckError(str(error)) from None
+        if candidate.chat_id != candidate.operator_id:
+            raise BotCheckError("Private chat identifier does not match the incoming sender")
+        prompt = candidate.text[len(marker) + 1:]
+        _validate_prompt_text(prompt)
+        matches.add(candidate)
+    if len(matches) > 1:
+        raise BotCheckError("Multiple matching requests; start a fresh review")
+    return next(iter(matches), None)
+
+
+def find_bound_command(updates, anchor: DirectBusinessMessage | ChatBinding, after: int, command: str | None,
+                       *, after_message_id=0) -> DirectBusinessMessage | None:
+    """Select text, a reserved control, or a message without text from the bound chat."""
+    if not isinstance(updates, list) or len(updates) >= 100:
+        raise BotCheckError("Telegram update queue is ambiguous or full")
+    matches = set()
+    for update in updates:
+        if not isinstance(update, dict) or type(update.get("update_id")) is not int or update["update_id"] <= after:
+            continue
+        raw = update.get("business_message")
+        if not isinstance(raw, dict) or raw.get("business_connection_id") != anchor.connection_id:
+            continue
+        chat, sender = raw.get("chat"), raw.get("from")
+        if (not isinstance(chat, dict) or chat.get("id") != anchor.chat_id
+                or not isinstance(sender, dict) or sender.get("id") != anchor.operator_id):
+            continue
+        if type(raw.get("message_id")) is int and raw["message_id"] <= after_message_id:
+            continue
+        text = raw.get("text")
+        if command is None:
+            if text is not None:
+                continue
+        elif not isinstance(text, str):
+            continue
+        else:
+            stripped = text.strip()
+            if command == "/prompt":
+                if stripped in _CONTROL_COMMANDS or stripped.partition(" ")[0] in {"/approve", "/deny"}:
+                    continue
+            elif stripped != command or raw.get("forward_origin") is not None:
+                continue
+        try:
+            candidate = require_direct_business_message(update)
+        except DirectMessageError as error:
+            raise BotCheckError(str(error)) from None
+        if command == "/prompt":
+            _validate_prompt_text(_follow_up_text(candidate.text))
+        matches.add(candidate)
+    if len(matches) > 1:
+        if command is None:
+            return min(matches, key=lambda message: message.update_id)
+        if command in _CONTROL_COMMANDS:
+            return max(matches, key=lambda message: message.update_id)
+        raise BotCheckError("Multiple matching prompts; finish this session and start a fresh review")
+    return next(iter(matches), None)
+
+
+def _request_updates(token, params):
+    # Repeating the same getUpdates request is safe. A sendMessage request may
+    # already have succeeded despite a transport failure and must not be retried.
+    for attempt in range(3):
+        try:
+            return _request(token, "getUpdates", params)
+        except TelegramRequestError as error:
+            if not error.retryable or attempt == 2:
+                raise
+            time.sleep(attempt + 1)
+
+
+def _poll(token, timeout=0):
+    return _request_updates(token, {"allowed_updates": _UPDATE_TYPES, "timeout": timeout})
+
+
+def _discard_pending_updates(token, binding=None):
+    """Disregard the dedicated bot's old delivery queue before arming a session."""
+    params = {"allowed_updates": _UPDATE_TYPES, "timeout": 0}
+    latest = 0
+    last_message_id = binding.last_message_id if binding is not None else 0
+    for _ in range(8):
+        updates = _request_updates(token, params)
+        if not isinstance(updates, list):
+            raise BotCheckError("Unexpected Telegram update queue")
+        if not updates:
+            return latest, last_message_id
+        if any(not isinstance(update, dict) or type(update.get("update_id")) is not int for update in updates):
+            raise BotCheckError("Unexpected update identifier in the old queue")
+        highest = max(update["update_id"] for update in updates)
+        if highest <= latest:
+            raise BotCheckError("Could not establish a fresh Telegram queue boundary")
+        latest = highest
+        if binding is not None:
+            for update in updates:
+                raw = update.get("business_message")
+                if (isinstance(raw, dict) and raw.get("business_connection_id") == binding.connection_id
+                        and isinstance(raw.get("chat"), dict) and raw["chat"].get("id") == binding.chat_id
+                        and isinstance(raw.get("from"), dict) and raw["from"].get("id") == binding.operator_id
+                        and type(raw.get("message_id")) is int):
+                    last_message_id = max(last_message_id, raw["message_id"])
+        params["offset"] = latest + 1
+    raise BotCheckError("Too many pending updates; restart the dedicated chat review")
+
+
+def find_pair_message(updates, marker, after):
+    if not isinstance(updates, list) or len(updates) >= 100:
+        raise BotCheckError("Telegram update queue is ambiguous or full")
+    matches = set()
+    for update in updates:
+        if not isinstance(update, dict) or type(update.get("update_id")) is not int or update["update_id"] <= after:
+            continue
+        raw = update.get("business_message")
+        if not isinstance(raw, dict) or raw.get("text") != marker:
+            continue
+        try:
+            message = require_direct_business_message(update)
+        except DirectMessageError as error:
+            raise BotCheckError(str(error)) from None
+        if message.chat_id != message.operator_id:
+            raise BotCheckError("Pairing message is outside the private operator chat")
+        matches.add(message)
+    if len(matches) > 1:
+        raise BotCheckError("Multiple pairing messages; start pairing again")
+    return next(iter(matches), None)
+
+
+def _verify_binding(token, binding: ChatBinding, bot_id: int):
+    if binding.bot_id != bot_id:
+        raise BotCheckError("A different bot was selected; use --pair to authorize it locally")
+    try:
+        _, status = _connection_identity(token, binding.connection_id, expected_owner=binding.account_id,
+                                         incoming_sender=binding.operator_id)
+    except BotCheckError:
+        raise BotCheckError("Saved connection no longer verifies; use --pair after reconnecting locally") from None
+    if not status.active or not status.can_reply or status.extra_rights:
+        raise BotCheckError("Saved connection is inactive or its permissions changed")
+
+
+def _pair_chat(token, store, bot_id, deadline, after):
+    marker = f"CODEX PAIR {secrets.token_hex(8)}"
+    print("One-time pairing: send this exact text from your main account to the agent's private chat:")
+    print(marker, flush=True)
+    input("Press Enter after sending the pairing code: ")
+    candidate = None
+    for attempt in range(3):
+        _check_deadline(deadline)
+        updates = _poll(token, timeout=3)
+        candidate = find_pair_message(updates, marker, after)
+        if candidate is not None:
+            _verify_updates(updates, candidate)
+            break
+        if attempt < 2:
+            time.sleep(1)
+    if candidate is None:
+        raise BotCheckError("No matching private pairing message received")
+    owner, status = _connection_identity(token, candidate.connection_id, incoming_sender=candidate.operator_id)
+    if not status.active or not status.can_reply or status.extra_rights:
+        raise BotCheckError("Pairing requires an active reply-only connection")
+    binding = ChatBinding(bot_id, owner, candidate.connection_id, candidate.chat_id, candidate.operator_id,
+                          candidate.message_id)
+    if input("Verified private chat. Type PAIR to save this encrypted local binding: ") != "PAIR":
+        raise BotCheckError("Pairing cancelled")
+    _verify_current(token, candidate, deadline)
+    _verify_binding(token, binding, bot_id)
+    store.save(binding)
+    print("Chat binding saved.")
+    return binding, candidate.update_id
+
+
+def _check_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise BotCheckError("Local review expired; start a fresh session")
+
+
+def _verify_updates(updates, request: DirectBusinessMessage, *, anchor=None):
+    change_after = request.update_id if anchor is None else anchor.update_id
+    if not isinstance(updates, list) or len(updates) >= 100:
+        raise BotCheckError("Cannot verify the current connection and request")
+    for update in updates:
+        if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+            continue
+        if update["update_id"] == request.update_id:
+            if direct_business_message(update) != request:
+                raise BotCheckError("The original request's metadata or content changed")
+        if update["update_id"] <= change_after:
+            continue
+        if "business_connection" in update or any(
+            name in update and (not isinstance(update[name], dict)
+                                or update[name].get("business_connection_id") == request.connection_id)
+            for name in ("edited_business_message", "deleted_business_messages")
+        ):
+            raise BotCheckError("Connection or message changed during local review")
+
+
+def _verify_current(token, request: DirectBusinessMessage, deadline, *, anchor=None, binding=None):
+    _check_deadline(deadline)
+    updates = _poll(token)
+    _verify_updates(updates, request, anchor=anchor)
+    if find_bound_command(updates, request, request.update_id, "/quit") is not None:
+        raise OperatorFinished("Telegram operator closed the session.")
+    stop = find_bound_command(updates, request, request.update_id, "/stop")
+    if stop is not None:
+        raise OperatorStopped(stop.update_id, stop.message_id)
+    # The request is already captured and reviewed locally. Re-delivery of its
+    # update is not a condition for validity; the active connection and any
+    # observed changes are checked separately before processing and sending.
+    owner = {"expected_owner": binding.account_id} if binding is not None else {}
+    status = _connection_status(token, request.connection_id, incoming_sender=request.operator_id, **owner)
+    if not status.active or not status.can_reply or status.extra_rights:
+        raise BotCheckError("Connection is inactive or its permissions changed")
+    _check_deadline(deadline)
+
+
+@asynccontextmanager
+async def reviewed_session(workspace: Path, *, review_file_changes=False, chat_only=False, workspace_agent=False,
+                           workspace_read_only=False, network_hosts=()):
+    local_review = (lambda text: print(text, file=sys.stderr, flush=True)) if review_file_changes else None
+    disabled_mcp_servers = ()
+    if chat_only or workspace_agent:
+        # An empty configured MCP table does not clear inherited entries.
+        async with AppServer(workspace, chat_only=chat_only, workspace_agent=workspace_agent,
+                             workspace_read_only=workspace_read_only, network_hosts=network_hosts) as discovery:
+            disabled_mcp_servers = await discovery.enabled_chat_mcp_servers()
+    async with AppServer(workspace, review_file_changes=review_file_changes or workspace_agent, chat_only=chat_only,
+                         workspace_agent=workspace_agent, workspace_read_only=workspace_read_only,
+                         disabled_mcp_servers=disabled_mcp_servers, network_hosts=network_hosts) as server:
+        adapter = MockAdapter()
+        bridge = Bridge(server, adapter, chat_id="local-reviewed-request", operator_id="operator",
+                        local_review=local_review, remote_review=workspace_agent)
+        await bridge.open(ephemeral=True)
+        try:
+            yield bridge
+        finally:
+            await bridge.close()
+
+
+async def run_session_prompt(bridge: Bridge, prompt: str, message_id: str) -> str:
+    bridge.adapter.messages.clear()
+    await bridge.receive(Message("local-reviewed-request", "operator", message_id, "/prompt " + prompt, direct=True))
+    await bridge.wait_idle()
+    if "Turn interrupted." in bridge.adapter.messages:
+        raise TurnInterrupted("Codex turn was interrupted")
+    if "Turn completed." not in bridge.adapter.messages or not bridge.completed_answers:
+        raise BotCheckError("Codex did not complete the reviewed request")
+    answer = "\n\n".join(bridge.completed_answers)
+    if not answer.strip() or len(answer.encode("utf-16-le")) // 2 > 4096:
+        raise BotCheckError("Answer is empty or too long for one Telegram message")
+    return answer
+
+
+async def run_reviewed_prompt(workspace: Path, prompt: str) -> str:
+    async with reviewed_session(workspace) as bridge:
+        return await run_session_prompt(bridge, prompt, "1")
+
+
+def _deliver_text(token, request: DirectBusinessMessage, text, *, markdown=False):
+    entities = []
+    if markdown:
+        text, entities = telegram_text(text)
+    payload = {
+        "business_connection_id": request.connection_id, "chat_id": request.chat_id, "text": text,
+        "link_preview_options": {"is_disabled": True},
+    }
+    if entities:
+        payload["entities"] = entities
+    result = _post(token, "sendMessage", payload)
+    if (not isinstance(result, dict) or result.get("business_connection_id") != request.connection_id
+            or not isinstance(result.get("chat"), dict) or result["chat"].get("id") != request.chat_id
+            or result.get("text") != text or type(result.get("message_id")) is not int
+            or result["message_id"] <= 0):
+        raise BotCheckError("Could not verify the sent message")
+    return result["message_id"]
+
+
+def _send_approval_notice(token, request, notice: ApprovalNotice, deadline, *, text=None):
+    if text is None:
+        text = _APPROVAL_MESSAGES.get((notice.category, notice.outcome))
+    if text is None:
+        raise BotCheckError("Unknown approval notification")
+    if notice.details:
+        text += "\n\n" + notice.details
+    _check_deadline(deadline)
+    status = _connection_status(token, request.connection_id, incoming_sender=request.operator_id)
+    if not status.active or not status.can_reply or status.extra_rights:
+        raise BotCheckError("Connection permissions changed before approval notification")
+    return _deliver_text(token, request, text)
+
+
+def _send_typing(token, request, deadline):
+    _check_deadline(deadline)
+    try:
+        status = _connection_status(token, request.connection_id, incoming_sender=request.operator_id)
+    except BotCheckError:
+        return False
+    if not status.active or not status.can_reply or status.extra_rights:
+        raise BotCheckError("Connection permissions changed during the turn")
+    try:
+        return _post(token, "sendChatAction", {"business_connection_id": request.connection_id,
+                                              "chat_id": request.chat_id, "action": "typing"}) is True
+    except BotCheckError:
+        return False
+
+
+async def _poll_local_file_review(bridge):
+    if not bridge.has_pending_file_review or not sys.stdin.isatty():
+        return
+    if not select.select([sys.stdin], [], [], 0)[0]:
+        return
+    line = sys.stdin.readline()
+    if not line:
+        raise BotCheckError("Local review terminal closed")
+    command, _, code = line.strip().partition(" ")
+    if command not in {"/review-accept", "/review-cancel"} or not await bridge.decide_local_file_review(
+            code, accept=command == "/review-accept"):
+        print("Use the matching /review-accept or /review-cancel code from the local preview.", file=sys.stderr)
+
+
+async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMessage, prompt: str, deadline, anchor,
+                               *, remote_review=False, binding=None):
+    """Monitor scoped stop controls and decisions for the active turn."""
+    turn = asyncio.create_task(run_session_prompt(bridge, prompt, str(request.message_id)))
+    poll_task = None
+    sent_declines = set()
+    published_review = None
+    next_typing = time.monotonic() + _TYPING_DELAY_SECONDS
+    typing_available = True
+
+    async def send_notices(notices):
+        nonlocal published_review
+        for notice in notices:
+            if notice.outcome == "declined":
+                if notice in sent_declines:
+                    continue
+                sent_declines.add(notice)
+            if remote_review and notice == ApprovalNotice("file", "pending"):
+                pending = bridge.pending_remote_review
+                if pending is None:
+                    continue
+                code, preview = pending
+                text = (f"Codex запрашивает согласование изменения файла.\n\n{preview}\n\n"
+                        f"/approve {code} или /deny {code} (60 секунд)")
+                if len(text.encode("utf-16-le")) // 2 > 4096:
+                    await bridge.decide_local_file_review(code, accept=False)
+                    continue
+                message_id = await asyncio.to_thread(_send_approval_notice, token, request, notice, deadline, text=text)
+                published_review = (code, message_id)
+                continue
+            if remote_review and notice.category == "file" and notice.outcome in {"approved", "cancelled"}:
+                text = "Codex: изменение файла согласовано." if notice.outcome == "approved" else "Codex: изменение файла отменено."
+                await asyncio.to_thread(_send_approval_notice, token, request, notice, deadline, text=text)
+            else:
+                await asyncio.to_thread(_send_approval_notice, token, request, notice, deadline)
+
+    async def result():
+        try:
+            return await turn
+        except TurnInterrupted:
+            raise OperatorStopped(request.update_id, request.message_id) from None
+
+    try:
+        while True:
+            done, _ = await asyncio.wait({turn}, timeout=_STOP_POLL_SECONDS)
+            notices = bridge.drain_approval_notices()
+            if done and not notices:
+                return await result()
+            _check_deadline(deadline)
+            poll_task = asyncio.create_task(asyncio.to_thread(_poll, token))
+            updates = await asyncio.shield(poll_task)
+            _verify_updates(updates, request, anchor=anchor)
+            quit_message = find_bound_command(updates, anchor, request.update_id, "/quit")
+            stop = find_bound_command(updates, anchor, request.update_id, "/stop")
+            control = quit_message or stop
+            if control is not None:
+                if not turn.done():
+                    await bridge.receive(Message("local-reviewed-request", "operator", str(control.message_id), "/stop", direct=True))
+                try:
+                    await asyncio.wait_for(asyncio.shield(turn), timeout=15)
+                except BotCheckError:
+                    if bridge.state != "idle" or "Turn interrupted." not in bridge.adapter.messages:
+                        raise
+                if bridge.state != "idle":
+                    raise BotCheckError("Could not confirm that Codex returned to idle")
+                await send_notices(notices + bridge.drain_approval_notices())
+                if quit_message is not None:
+                    raise OperatorFinished("Telegram operator closed the session.")
+                raise OperatorStopped(stop.update_id, stop.message_id)
+            if published_review is not None and bridge.pending_remote_review is not None:
+                code, notice_id = published_review
+                if bridge.pending_remote_review[0] == code:
+                    deny = find_bound_command(updates, anchor, request.update_id, f"/deny {code}", after_message_id=notice_id)
+                    approve = find_bound_command(updates, anchor, request.update_id, f"/approve {code}", after_message_id=notice_id)
+                    decision = deny or approve
+                    if decision is not None:
+                        await asyncio.to_thread(_verify_current, token, decision, deadline, anchor=anchor, binding=binding)
+                        await bridge.decide_local_file_review(code, accept=deny is None)
+                        published_review = None
+            await send_notices(notices + bridge.drain_approval_notices())
+            if done:
+                return await result()
+            if not remote_review:
+                await _poll_local_file_review(bridge)
+            if (typing_available and not turn.done() and not bridge.has_pending_file_review
+                    and time.monotonic() >= next_typing):
+                typing_available = await asyncio.to_thread(_send_typing, token, request, deadline)
+                next_typing = time.monotonic() + _TYPING_INTERVAL_SECONDS
+                if not typing_available:
+                    print("Telegram typing indicator unavailable for this turn.", file=sys.stderr)
+    finally:
+        try:
+            if not turn.done():
+                try:
+                    await bridge.close()
+                finally:
+                    turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        finally:
+            if poll_task is not None:
+                await asyncio.gather(poll_task, return_exceptions=True)
+
+
+def _send_reviewed_answer(token, request: DirectBusinessMessage, answer: str, deadline, *, anchor=None, binding=None):
+    if not answer.strip() or len(answer.encode("utf-16-le")) // 2 > 4096 or render(answer, limit=4096) != answer:
+        raise BotCheckError("Answer cannot be presented as one reviewed plain-text message")
+    if input("Type SEND to approve this exact answer for the same private chat: ") != "SEND":
+        raise BotCheckError("Local answer review cancelled")
+    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+    _deliver_text(token, request, answer, markdown=True)
+
+
+def _prepare_review(token: str, workspace: Path, turns: int, *, identity=None, dialog_test=False, chat_only=False,
+                    workspace_agent=False, workspace_read_only=False, network_hosts=()):
+    username, supported = identity[1:] if identity is not None else check_bot(token)
+    if not supported:
+        raise BotCheckError("Chat Automation is disabled for this bot")
+    info = _request(token, "getWebhookInfo")
+    if not isinstance(info, dict) or info.get("url") != "":
+        raise BotCheckError("Use a dedicated bot without a webhook")
+    print(f"Bot: @{username}; workspace: {workspace}")
+    if dialog_test:
+        print(f"Up to {turns} test replies without per-message confirmation. Only fixed synthetic questions reach Codex.")
+        print(_DIALOG_TEST_HELP)
+    elif chat_only:
+        print(f"Up to {turns} Codex replies without per-message confirmation. Local execution and connected tools are disabled.")
+        print("Your messages and Codex responses are processed by the model provider and sent to the bound chat. Use non-sensitive data.")
+    elif workspace_agent:
+        if workspace_read_only:
+            print(f"Up to {turns} Codex replies in the read-only workspace. Eligible file additions and edits require one-time confirmation in Telegram.")
+        else:
+            print(f"Up to {turns} Codex replies in the workspace-write sandbox. Codex may create, edit and delete files inside the selected workspace.")
+        if network_hosts:
+            print("Codex command networking is restricted to the following locally selected public development hosts:", ", ".join(network_hosts))
+        else:
+            print("Command networking is disabled.")
+        print("Additional permission requests are denied. Answers and eligible approval previews are sent to the bound chat.")
+    else:
+        print(f"Up to {turns} supervised request(s); Codex processes the approved text and relevant task context. "
+              "Use non-sensitive test data. The bridge keeps no saved chat history; the model provider's data policies apply.")
+    if identity is not None:
+        print("The local chat binding is saved between runs. Old pending bot updates are acknowledged and ignored before the session is ready.")
+    if input("Confirm both account owners consent to this specific private chat and processing by Codex (type CONSENT): ") != "CONSENT":
+        raise BotCheckError("Local consent not confirmed")
+    return time.monotonic() + min(turns * _SESSION_SECONDS, 900)
+
+
+def _restore_filter(token):
+    try:
+        _request_updates(token, {"allowed_updates": ["business_connection"], "timeout": 0, "limit": 1})
+    except BotCheckError as error:
+        print(f"Could not restore the connection-only update filter ({error}).", file=sys.stderr)
+
+
+def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=None, automatic=False):
+    _check_deadline(deadline)
+    scope = anchor or binding
+    after_message_id = binding.last_message_id if binding is not None else 0
+    if automatic and scope is None:
+        raise BotCheckError("Automatic polling requires a paired private chat")
+    if scope is None:
+        marker = f"CODEX REQUEST {secrets.token_hex(8)}"
+        print("From your main account, send this prefix followed by a space and your prompt to the agent's private chat:")
+        print(marker, flush=True)
+    else:
+        print("Send your question as a new message in the same private chat. /stop interrupts a turn, /quit ends the session.", flush=True)
+    if not automatic and input("Press Enter after sending the request, or type END to finish: ") == "END":
+        return None
+    request = None
+    attempt = 0
+    while automatic or attempt < 3:
+        _check_deadline(deadline)
+        updates = _poll(token, timeout=3)
+        if scope is not None:
+            if not isinstance(updates, list) or len(updates) >= 100:
+                raise BotCheckError("Telegram update queue is ambiguous or full")
+            if anchor is not None:
+                _verify_updates(updates, anchor)
+            else:
+                for update in updates:
+                    if not isinstance(update, dict) or type(update.get("update_id")) is not int or update["update_id"] <= after:
+                        continue
+                    if "business_connection" in update or any(
+                        name in update and (not isinstance(update[name], dict)
+                                            or update[name].get("business_connection_id") == binding.connection_id)
+                        for name in ("edited_business_message", "deleted_business_messages")
+                    ):
+                        raise BotCheckError("Saved chat connection or content changed after startup")
+            if find_bound_command(updates, scope, after, "/quit", after_message_id=after_message_id) is not None:
+                raise OperatorFinished("Telegram operator closed the session.")
+            stop = find_bound_command(updates, scope, after, "/stop", after_message_id=after_message_id)
+            if stop is not None:
+                raise OperatorStopped(stop.update_id, stop.message_id)
+            status = find_bound_command(updates, scope, after, "/status", after_message_id=after_message_id)
+            if status is not None:
+                raise StatusRequested(status.update_id, status.message_id)
+            request = find_bound_command(updates, scope, after, "/prompt", after_message_id=after_message_id)
+            media = find_bound_command(updates, scope, after, None, after_message_id=after_message_id)
+            if media is not None and (request is None or media.update_id < request.update_id):
+                request = media
+        else:
+            request = find_request(updates, marker)
+        if request is not None:
+            _verify_updates(updates, request, anchor=anchor)
+            break
+        attempt += 1
+        if automatic or attempt < 3:
+            time.sleep(1)
+    if request is None:
+        raise BotCheckError("No matching private request received")
+    if scope is not None and (request.connection_id, request.chat_id, request.operator_id) != (
+            scope.connection_id, scope.chat_id, scope.operator_id):
+        raise BotCheckError("Follow-up is outside the authorized session chat")
+    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+    if request.text is None:
+        return request, None
+    return request, request.text[len(marker) + 1:] if scope is None else _follow_up_text(request.text)
+
+
+def _confirm_prompt(token, request, prompt, deadline, *, anchor=None, binding=None):
+    preview = prompt if render(prompt, limit=4096) == prompt else repr(prompt)
+    print("\nIncoming text for local review:\n" + preview, flush=True)
+    if input("Type RUN to submit this request to a read-only ephemeral Codex thread: ") != "RUN":
+        raise BotCheckError("Local request review cancelled")
+    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+
+
+def _confirm_answer(token, request, answer, deadline, *, anchor=None, binding=None):
+    _check_deadline(deadline)
+    print("\nAnswer for local review:\n" + answer, flush=True)
+    _send_reviewed_answer(token, request, answer, deadline, anchor=anchor, binding=binding)
+    print("Reviewed answer sent and verified by Telegram.")
+
+
+async def _run_dialog_test(token, bridge, request, prompt, deadline, *, anchor, binding):
+    expected = _DIALOG_TEST_CASES.get(prompt.casefold())
+    if expected is None:
+        answer = _DIALOG_TEST_HELP
+    else:
+        # Remote text never becomes a model instruction in this test mode.
+        synthetic_prompt = f"For a synthetic dialogue test, respond with exactly this text and use no tools: {expected}"
+        answer = await run_monitored_prompt(token, bridge, request, synthetic_prompt, deadline, anchor)
+        if answer != expected:
+            raise BotCheckError("Codex did not produce the expected test reply")
+    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+    _deliver_text(token, request, answer)
+    print("Dialog test reply sent and verified by Telegram.", flush=True)
+
+
+def run_reviewed_exchange(token: str, workspace: Path):
+    deadline = _prepare_review(token, workspace, 1)
+    try:
+        _poll(token)
+        incoming = _receive_reviewed_request(token, deadline)
+        if incoming is None:
+            return
+        request, prompt = incoming
+        _confirm_prompt(token, request, prompt, deadline)
+        answer = asyncio.run(run_reviewed_prompt(workspace, prompt))
+        _confirm_answer(token, request, answer, deadline)
+    finally:
+        _restore_filter(token)
+
+
+async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, binding_store=None, re_pair=False,
+                                    review_file_changes=False, dialog_test=False, chat_only=False, workspace_agent=False,
+                                    workspace_read_only=False, network_hosts=()):
+    automatic = dialog_test or chat_only or workspace_agent
+    if automatic and (binding_store is None or review_file_changes):
+        raise BotCheckError("Automatic chat requires a paired private chat")
+    if (chat_only or dialog_test) and any(workspace.iterdir()):
+        raise BotCheckError("Automatic chat requires an empty workspace")
+    if workspace_agent and (Path.home().resolve().is_relative_to(workspace) or workspace.stat().st_uid != os.getuid()):
+        raise BotCheckError("Select a specific project or disposable workspace")
+    if network_hosts and (not workspace_agent or any(host not in DEVELOPMENT_NETWORK_HOSTS for host in network_hosts)):
+        raise BotCheckError("Select supported development hosts in agent mode")
+    identity = check_bot_identity(token) if binding_store is not None else None
+    deadline = _prepare_review(token, workspace, turns, identity=identity, dialog_test=dialog_test, chat_only=chat_only,
+                               workspace_agent=workspace_agent, workspace_read_only=workspace_read_only, network_hosts=network_hosts)
+    anchor = None
+    seen = set()
+    last_update_id = 0
+    binding = None
+    try:
+        if binding_store is None:
+            _poll(token)
+        else:
+            binding = binding_store.load()
+            if binding is not None and not re_pair:
+                _verify_binding(token, binding, identity[0])
+            last_update_id, old_message_id = _discard_pending_updates(token, binding if not re_pair else None)
+            if binding is None or re_pair:
+                binding, last_update_id = _pair_chat(token, binding_store, identity[0], deadline, last_update_id)
+            else:
+                if old_message_id > binding.last_message_id:
+                    binding = binding.advance(old_message_id)
+                    binding_store.save(binding)
+                print("Saved private chat binding verified.")
+        if workspace_agent:
+            session = reviewed_session(workspace, workspace_agent=True, workspace_read_only=workspace_read_only,
+                                       network_hosts=network_hosts)
+        elif chat_only:
+            session = reviewed_session(workspace, chat_only=True)
+        elif review_file_changes:
+            session = reviewed_session(workspace, review_file_changes=True)
+        else:
+            session = reviewed_session(workspace)
+        async with session as bridge:
+            completed = 0
+            while completed < turns:
+                try:
+                    incoming = _receive_reviewed_request(token, deadline, anchor=anchor, after=last_update_id,
+                                                         binding=binding, automatic=automatic)
+                    if incoming is None:
+                        return
+                    request, prompt = incoming
+                    if request.message_id in seen or request.update_id <= last_update_id:
+                        raise BotCheckError("Message was already processed in this session")
+                    if anchor is None:
+                        anchor = request
+                    seen.add(request.message_id)
+                    last_update_id = request.update_id
+                    if binding is not None:
+                        binding = binding.advance(request.message_id)
+                        binding_store.save(binding)
+                    if prompt is None:
+                        _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+                        _deliver_text(token, request, _UNSUPPORTED_MEDIA_REPLY)
+                        continue
+                    if dialog_test:
+                        await _run_dialog_test(token, bridge, request, prompt, deadline, anchor=anchor, binding=binding)
+                    elif chat_only or workspace_agent:
+                        review = {"remote_review": True, "binding": binding} if workspace_agent else {}
+                        answer = await run_monitored_prompt(token, bridge, request, prompt, deadline, anchor, **review)
+                        if render(answer, limit=4096) != answer:
+                            raise BotCheckError("Answer contains unsupported control characters")
+                        _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+                        _deliver_text(token, request, answer, markdown=True)
+                        print("Codex reply sent and verified by Telegram.", flush=True)
+                    else:
+                        _confirm_prompt(token, request, prompt, deadline, anchor=anchor, binding=binding)
+                        answer = await run_monitored_prompt(token, bridge, request, prompt, deadline, anchor)
+                        _confirm_answer(token, request, answer, deadline, anchor=anchor, binding=binding)
+                    completed += 1
+                except OperatorStopped as stopped:
+                    last_update_id = max(last_update_id, stopped.update_id)
+                    if binding is not None and stopped.message_id is not None and stopped.message_id > binding.last_message_id:
+                        binding = binding.advance(stopped.message_id)
+                        binding_store.save(binding)
+                    if bridge.state != "idle":
+                        raise BotCheckError("Codex did not return to idle after stop")
+                    print("Current turn stopped. Conversation remains open.")
+                except StatusRequested as status:
+                    last_update_id = max(last_update_id, status.update_id)
+                    if binding is not None and status.message_id is not None and status.message_id > binding.last_message_id:
+                        binding = binding.advance(status.message_id)
+                        binding_store.save(binding)
+                    print(f"Session: {bridge.state}.")
+            print(f"Session completed after {completed} {'reply' if completed == 1 else 'replies'}.", flush=True)
+    finally:
+        _restore_filter(token)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("workspace", type=Path, help="Explicitly selected local workspace")
+    parser.add_argument("--turns", type=int, choices=range(1, 6), default=1,
+                        help="Number of completed reviewed replies in one ephemeral thread")
+    parser.add_argument("--pair", action="store_true", help="Explicitly replace the saved chat binding")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--review-file-changes", action="store_true", help="Enable one-time local workspace file review")
+    mode.add_argument("--dialog-test", action="store_true", help="Exercise automatic replies to fixed synthetic questions in an empty workspace")
+    mode.add_argument("--chat", action="store_true", help="Automatic Codex text dialogue without local execution or connected tools")
+    mode.add_argument("--agent", action="store_true", help="Run Codex in a workspace-write sandbox")
+    parser.add_argument("--read-only", action="store_true", help="Use the read-only sandbox with Telegram file approvals in agent mode")
+    parser.add_argument("--network-host", choices=DEVELOPMENT_NETWORK_HOSTS, action="append", default=[],
+                        metavar="HOST", help="Allow a public development host through Codex's network proxy (repeatable, --agent required)")
+    args = parser.parse_args()
+    if args.read_only and not args.agent:
+        parser.error("--read-only requires --agent")
+    if args.network_host and not args.agent:
+        parser.error("--network-host requires --agent")
+    if not sys.stdin.isatty():
+        parser.error("The reviewed exchange requires an interactive local terminal")
+    try:
+        workspace = args.workspace.resolve(strict=True)
+        if not workspace.is_dir():
+            raise BotCheckError("Select a local directory")
+        token = read_bot_token()
+        with BindingStore.default() as store:
+            asyncio.run(run_reviewed_conversation(token, workspace, args.turns, binding_store=store, re_pair=args.pair,
+                                                review_file_changes=args.review_file_changes, dialog_test=args.dialog_test,
+                                                chat_only=args.chat, workspace_agent=args.agent,
+                                                workspace_read_only=args.read_only, network_hosts=args.network_host))
+    except (OperatorStopped, OperatorFinished) as stopped:
+        print(str(stopped))
+        return 0
+    except (BotCheckError, BindingError, ProtocolError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, TimeoutError, getpass.GetPassWarning):
+        print("Reviewed exchange could not continue safely.", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

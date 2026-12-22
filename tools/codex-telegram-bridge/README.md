@@ -1,6 +1,314 @@
 # Codex Telegram Bridge
 
-Status: concept / design proposal. Nothing is implemented yet.
+Status: local prototype. Development steps 1 and 2 have an initial implementation
+and validation, step 3 has an integration evaluation and offline Chat Automation
+adapter, and local persistence from step 4 is implemented. The operator confirmed
+a live, fixed-response Telegram–Codex round trip and a single supervised user-text
+exchange and multi-turn session. Supervised plain-text follow-ups, turn-only
+stop and encrypted one-time chat pairing are implemented. The operator confirmed
+that the saved pairing worked. Fixed Telegram approval notifications are
+implemented and verified with actual Codex and a synthetic Telegram transport.
+The operator confirmed the bounded `--chat` mode supports live free-text
+dialogue with startup consent and no per-message local confirmations. The
+`--agent` mode uses the native Codex workspace-write sandbox and one-time
+Telegram decisions for eligible file approval requests. The read-only variant
+remains available as `--agent --read-only`.
+Outgoing answers use native Telegram formatting entities. Approval denials
+include command and reason details, and a typing indicator is refreshed during
+active turns. The optional network mode uses a native Codex proxy and explicitly
+selected public development hosts.
+
+## Running the local prototype
+
+Requires Python 3.11+ on Linux and an authenticated Codex CLI. The prototype was
+validated with Python 3.12.3 and Codex CLI 0.178.0. The saved Telegram binding
+uses authenticated encryption from `cryptography`, and answer formatting uses
+`markdown-it-py`. Both dependencies are listed in `requirements.txt`.
+
+From this directory, run the automated tests and the optional live smoke test:
+
+```sh
+python3 -B -m unittest discover -s tests -v
+python3 -B smoke.py
+```
+
+The tests use a deterministic fake App Server subprocess with synthetic messages.
+The smoke test uses the configured Codex account and makes real model requests
+with synthetic prompts in a temporary directory. It verifies a first turn,
+continuation after restarting the server, persistent message deduplication,
+interruption of a live turn, a synthetic Chat Automation update through the
+offline adapter, cancellation of a real file approval request, and context
+continuity in an ephemeral reviewed Codex thread. Codex
+may retain the corresponding session history in its normal local storage after
+the temporary workspace is removed.
+
+To try the interactive mock adapter, explicitly select a local directory, for
+example a disposable workspace:
+
+```sh
+workspace=$(mktemp -d)
+python3 -B demo.py "$workspace"
+```
+
+Enter `/prompt TEXT` to start a turn, `/status` to inspect its state, `/stop` to
+interrupt it, and `/quit` to close the local client. The terminal prints the
+thread ID at startup. To resume that thread from the same directory, run
+`python3 -B demo.py "$workspace" --resume THREAD_ID` with the printed ID.
+The selected directory must still exist. Follow-up prompts use the same thread.
+
+To opt into one-time local review of workspace file additions and updates, run
+the terminal driver interactively:
+
+```sh
+python3 -B demo.py "$workspace" --review-file-changes
+```
+
+When Codex requests approval for an eligible file change, the trusted terminal
+displays the complete escaped preview and a short review code. Enter
+`/review-accept CODE` to allow that one proposed change or `/review-cancel CODE`
+to cancel it. `/stop` also cancels a pending review; after 60 seconds without a
+decision the request is cancelled. These local terminal commands are intercepted
+before they become mock chat messages. The request must match the active thread,
+turn and file item, and its paths must resolve inside the selected workspace.
+Ambiguous paths, moves, deletes, session-wide write grants or incomplete/oversized
+previews are rejected in this initial review implementation.
+
+For durable local session state, create a private directory outside the selected
+workspace and pass the same state file on subsequent runs:
+
+```sh
+state_dir=$(mktemp -d)
+python3 -B demo.py "$workspace" --state "$state_dir/session.sqlite"
+```
+
+The optional SQLite file binds the workspace, mock operator, chat and Codex
+thread. After the first dispatched turn, a normal restart resumes the bound
+thread automatically. A session closed before its first turn starts a new thread
+on the next launch, since Codex may not have saved the unused thread. A terminal
+event must be observed before an in-flight turn can be considered finished.
+If the process crashes before that event, startup with the same state file
+fails closed. Inspect the old thread locally in Codex before starting a new
+session. The bridge never retries a previously claimed message automatically.
+
+The prototype accepts messages only from its configured mock operator and chat,
+with a positive direct-message flag, a unique message ID and an explicit command.
+The local terminal supplies those fields. Raw protocol frames, tool output,
+approval payloads and stderr are excluded from adapter output.
+
+### Current implementation boundaries
+
+- The App Server runs as a child process over private stdio pipes, with the
+  selected workspace and a read-only sandbox. The bridge checks the returned
+  workspace, sandbox, network restriction and manual approval reviewer before
+  sending prompts. It inherits the local approval policy and does not send
+  per-turn permission overrides.
+- Command approvals and file approvals without an explicit local review are
+  cancelled. Permission requests receive an empty turn-scoped grant, and other
+  server requests receive an RPC error. With the opt-in terminal review, the
+  reviewer may approve a single eligible file change through Codex's own
+  approval protocol. Session or persistent approval grants are excluded.
+- Progress consists of completed commentary messages and turn status. Answers
+  are bounded plain text; terminal controls are removed. A provider can still
+  include sensitive information in a natural-language answer, so the mock
+  adapter is for local testing only. Existing Codex configuration and enabled
+  tools may access data according to their own permissions.
+- Optional SQLite state persists the session binding, command message IDs and
+  whether a turn has an unconfirmed outcome. The file has owner-only access
+  and concurrent use is rejected. Prompt text, answers, and approval data are
+  excluded. State storage is currently intended for synthetic local data.
+
+## First supervised Telegram request
+
+After the dedicated account's fixed round-trip check passes with reply-only
+permissions, try a single locally reviewed text request in a disposable workspace:
+
+```sh
+workspace=$(mktemp -d)
+python3 -B reviewed_telegram.py "$workspace"
+```
+
+Enter the bot token at the hidden prompt. Confirm that the participants consent to
+this chat and Codex processing by typing `CONSENT`. On the first run, send the
+displayed `CODEX PAIR ...` code from the operator account to the dedicated agent
+account, press Enter, and type `PAIR` locally to save the binding. Then send a
+short, non-sensitive test prompt as ordinary text and press Enter. Review the
+exact prompt and type `RUN` to submit it. Review the completed answer and type
+`SEND` to relay that one answer to the same private chat.
+
+Subsequent runs verify the saved binding and prompt for ordinary text immediately.
+Old pending bot updates are acknowledged and ignored before the terminal is ready;
+the last handled message identifier is saved before dispatch. The binding contains
+only the bot, account, connection, chat and operator identifiers and the message
+watermark. It is authenticated and encrypted in the local state directory, with
+its key in the separate local configuration directory and owner-only permissions.
+The bot token and message content are excluded. Use `--pair` only to deliberately
+replace a binding after changing the account, bot connection, or authorized chat.
+
+This mode uses one ephemeral, read-only Codex thread, rejects approval requests,
+and confirms connection status before processing and sending. The live bridge
+keeps no saved message content or conversation history. The operator must remain at
+the terminal during the test. See [Telegram integration evaluation](TELEGRAM.md)
+for the data handling and remaining integration boundaries.
+
+For follow-up prompts in one locally supervised conversation, request multiple
+turns at startup (one to five):
+
+```sh
+python3 -B reviewed_telegram.py "$workspace" --turns 3
+```
+
+Enter the token and scoped consent once. The saved pairing is reused across
+launches. Send ordinary text as a new message in the same private chat when the
+terminal is ready for the next turn. Confirm `RUN` and `SEND`
+per turn. The same ephemeral Codex
+thread retains conversation context for the duration of this session. Type
+`END` at the next request prompt to finish early. The selected chat and operator
+are bound by the saved local pairing. A `/stop` message from the same chat interrupts
+a locally approved running turn and returns to the idle conversation when Codex
+confirms completion of the interruption. `/quit` finishes the session, and
+`/status` displays idle status in the local terminal. Subsequent changed
+connections or observed edits/deletions invalidate the session, and a message
+ID is processed at most once in that session. The turn limit counts completed
+reviewed replies. The local session expires after
+a bounded period, at most 15 minutes, and its context is not resumed after the
+process closes.
+
+### Dialogue test without per-message terminal confirmations
+
+To test the phone-only message flow with real Codex and a fresh empty workspace:
+
+```sh
+workspace=$(mktemp -d)
+python3 -B reviewed_telegram.py "$workspace" --turns 3 --dialog-test
+```
+
+Enter the bot token and confirm `CONSENT` once at startup. After the saved chat
+binding is verified and the client is ready, send `Привет`, `Сколько будет 2 + 2?`,
+or `Как дела?` in the bound private chat, one message at a time. This mode polls
+automatically, with no per-message Enter, `RUN` or `SEND`. It sends a fixed
+synthetic instruction to Codex for each matching test question and verifies the
+exact expected answer before sending. Other messages receive the fixed help
+text without reaching Codex. The configured turn limit includes help replies.
+Use `/quit` to end the test early. The empty workspace and default approval
+denial are required.
+
+### Free-text dialogue
+
+To send arbitrary text to a real Codex thread and receive its replies without
+per-message terminal interaction, run:
+
+```sh
+workspace=$(mktemp -d)
+python3 -B reviewed_telegram.py "$workspace" --turns 5 --chat
+```
+
+Enter the bot token and `CONSENT` at startup. When the saved pairing has been
+verified and the client is waiting for a message, the paired operator can ask
+any text question and send follow-ups in the same private chat. Replies are sent
+automatically. `/stop` interrupts a turn, `/quit` closes the conversation, and
+the session expires after at most 15 minutes or five completed replies.
+
+This mode uses the App Server's empty environment selection alongside its
+read-only sandbox and manual approval policy. It disables local execution,
+hosted search, apps, plugins, and inherited MCP servers for the child process.
+Startup verifies the effective configuration, empty environment list and empty
+MCP tool/resource inventory before dispatching any chat prompt. The model may
+still receive the user's global Codex instructions. The bridge does not change
+the global CLI configuration or store chat content.
+
+### Workspace agent
+
+Select a project you own or start with a disposable workspace:
+
+```sh
+workspace=$(mktemp -d)
+printf 'Project name is Cedar.\n' > "$workspace/notes.txt"
+python3 -B reviewed_telegram.py "$workspace" --turns 5 --agent
+```
+
+Enter the bot token and `CONSENT` at startup. Send ordinary messages in the
+paired chat. Ask Codex to read `notes.txt`, create a file or make a directory.
+App Server runs the ordinary agent in a named workspace-write sandbox, allowing
+routine filesystem changes and commands inside the selected workspace. The
+minimal runtime remains readable. Other workspace roots and writes to protected
+project metadata (`.git`, `.agents`, `.codex`, `.aws`) are blocked. Startup
+validates the effective permission profile and approval policy. Command network
+access is disabled by default.
+
+For new messages from the bound operator, the bridge forwards the visible
+`text` field without interpreting Telegram formatting, embedded link metadata,
+or quoted-message context. A message without text receives a fixed unsupported
+media reply while the session is waiting for input. This reply consumes no
+Codex turn. The bridge does not download media.
+
+For eligible file approval requests, Telegram shows the complete proposed
+changes and a short code. Send `/approve CODE` or `/deny CODE` within 60
+seconds. To require file review for edits, use `--agent --read-only`.
+`/stop` cancels the current turn and `/quit` ends the session. Command
+escalations and permission grants are denied and reported. The notice includes
+the scoped command, requested access and Codex's explanation when available.
+Common credential forms are redacted. File requests that cannot be shown
+completely in one Telegram message are cancelled.
+
+### Network access and output presentation
+
+To clone a public repository hosted on GitHub through the native sandbox proxy:
+
+```sh
+python3 -B reviewed_telegram.py "$workspace" --turns 5 --agent --network-host github.com
+```
+
+Repeat `--network-host` at startup to authorize additional supported public
+development hosts. The current supported list is defined in `app_server.py`
+and includes public Git hosting and package registry domains. The profile uses
+exact hosts, disabled private-network access and no broad permission grants.
+The operator sees the selected destinations before `CONSENT`. An unlisted
+destination remains blocked. The prototype does not accept wildcard or arbitrary
+remote network permission expansions. See the [Codex permissions guide](https://learn.chatgpt.com/docs/permissions).
+
+Model answers are rendered from Markdown into Telegram text and formatting
+entities for headings, lists, links, emphasis, code and readable tables. The
+bridge verifies the actual visible text returned by Telegram. Link previews are
+disabled. On turns that take longer than a moment, the Telegram typing action is
+refreshed while Codex is running and stops being refreshed during file review or
+when the turn ends. Typing expires on its own if a turn is cancelled. Failure of
+the optional typing indicator does not prevent an answer.
+
+On Linux, check the installed CLI's sandbox before trying `--agent`:
+
+```sh
+codex sandbox -- /bin/true
+```
+
+For Ubuntu AppArmor setup, see the [Codex sandbox documentation](https://learn.chatgpt.com/docs/sandboxing).
+
+### Approval notifications in Telegram
+
+During a running reviewed turn, the bridge sends fixed status messages for
+Codex approval requests to the bound private chat. Command and permission
+requests are denied and reported. File requests are denied by default; enable
+the existing local file reviewer for a disposable workspace to test a pending
+request and its resolution:
+
+```sh
+workspace=$(mktemp -d)
+python3 -B reviewed_telegram.py "$workspace" --turns 2 --review-file-changes
+```
+
+Send an ordinary message asking Codex to create `approval-test.txt` containing
+`TEST` using `apply_patch`, then confirm `RUN` locally. If Codex requests file
+approval, Telegram receives a pending notification. The complete preview and
+review code appear in the terminal. Use `/review-accept CODE` or
+`/review-cancel CODE` locally, or send `/stop` in Telegram to cancel the turn.
+Telegram receives the corresponding status. The bridge checks the active
+reply-only connection before sending each notification. File paths, diffs,
+review codes and command arguments stay in the local approval interface.
+The regular prompt and answer reviews still use `RUN` and `SEND`.
+
+See [App Server validation findings](FINDINGS.md) for the protocol observations,
+test results and remaining work before a messenger integration.
+See [Telegram integration evaluation](TELEGRAM.md) for the documented profile
+automation option, platform conditions and offline adapter verification.
 
 ## Motivation
 
@@ -56,8 +364,9 @@ and applicable platform rules have been checked.
 ## Boundaries for the MVP
 
 - One dedicated private chat and one explicitly authorized operator.
-- Only deliberate requests from that operator are eligible as agent prompts.
-  Forwarded, quoted, historical, and unrelated chat messages are not commands.
+- Only new messages from that operator in the paired chat are eligible as
+  prompts. The bridge uses the visible text. Forwarded messages do not trigger
+  reserved session or approval controls.
 - Use only preselected local workspaces and retain default sandbox restrictions.
   No direct remote shell interface or unattended privilege escalation.
 - Require explicit local approval for security-sensitive actions. A chat message
