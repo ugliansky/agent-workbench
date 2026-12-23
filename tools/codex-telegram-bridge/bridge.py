@@ -51,6 +51,9 @@ class MockAdapter:
         self.messages.append(text)
 
 
+MAX_FINAL_ANSWER = 32768
+
+
 def render(text: str, limit: int = 4000) -> str:
     # Strip terminal controls and bound each displayed message.
     clean = "".join(c for c in text[:limit + 1]
@@ -309,7 +312,7 @@ class Bridge:
                     self.adapter.send(render(item["text"]))
                     self._progress_count += 1
             else:
-                self._answers.append(render(item["text"]))
+                self._answers.append(render(item["text"], limit=MAX_FINAL_ANSWER))
                 self._answers = self._answers[-3:]
         elif event["method"] == "turn/completed" and params["turn"]["id"] == self.turn_id:
             self._clear_review(notify=True)

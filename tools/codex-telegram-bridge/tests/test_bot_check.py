@@ -4,7 +4,7 @@ import urllib.error
 from unittest.mock import AsyncMock, call, patch, MagicMock
 
 from check_telegram_bot import BotCheckError, TelegramRequestError, NoRedirect, check_bot, check_connection, check_test_message, ConnectionStatus
-from check_telegram_bot import ProbeResult, _request, _send_codex_test_reply
+from check_telegram_bot import ProbeResult, _connection_status, _request, _send_codex_test_reply
 
 
 class BotCheckTests(unittest.TestCase):
@@ -26,7 +26,8 @@ class BotCheckTests(unittest.TestCase):
 
     def test_error_does_not_disclose_token(self):
         token = "123456:synthetic_token"
-        with patch("check_telegram_bot.urllib.request.build_opener") as build:
+        with (patch("check_telegram_bot.urllib.request.build_opener") as build,
+              patch("check_telegram_bot.time.sleep")):
             build.return_value.open.side_effect = urllib.error.URLError(token)
             with self.assertRaises(BotCheckError) as raised:
                 check_bot(token)
@@ -34,7 +35,7 @@ class BotCheckTests(unittest.TestCase):
 
     def test_http_failure_reports_status_without_token_or_response_text(self):
         token = "123456:synthetic_token"
-        for status, retryable in ((409, False), (503, True)):
+        for status, retryable in ((409, False), (429, True), (503, True)):
             with self.subTest(status=status), patch("check_telegram_bot.urllib.request.build_opener") as build:
                 build.return_value.open.side_effect = urllib.error.HTTPError(
                     f"https://api.telegram.org/bot{token}/getUpdates", status, "private error text", {}, None)
@@ -69,6 +70,16 @@ class BotCheckTests(unittest.TestCase):
             call(token, "getUpdates", {"allowed_updates": ["business_connection"], "timeout": 0}),
             call(token, "getBusinessConnection", {"business_connection_id": "current"}),
         ])
+
+    def test_connection_metadata_read_recovers_from_temporary_failure(self):
+        current = {"id": "current", "user": {"id": 11}, "is_enabled": True, "rights": {"can_reply": True}}
+        with (patch("check_telegram_bot._request", side_effect=[
+                TelegramRequestError("temporary network failure", retryable=True), current]) as request,
+              patch("check_telegram_bot.time.sleep") as sleep):
+            self.assertEqual(_connection_status("synthetic-token", "current", expected_owner=11),
+                             ConnectionStatus(True, True, ()))
+            self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+            sleep.assert_called_once_with(1)
 
     def test_connection_rejects_no_notification_or_multiple_owners(self):
         for updates in ([], [

@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from chat_automation import DirectBusinessMessage
 from reviewed_telegram import _deliver_text
-from telegram_format import telegram_text
+from telegram_format import telegram_messages, telegram_text
 
 
 class TelegramFormatTests(unittest.TestCase):
@@ -26,6 +26,21 @@ class TelegramFormatTests(unittest.TestCase):
         self.assertEqual(telegram_text("A normal reply & <text>."), ("A normal reply & <text>.", []))
         text, _ = telegram_text("| Key | Value |\n| --- | --- |\n| a | 1 |")
         self.assertEqual(text, "Key | Value\na | 1")
+
+    def test_long_formatted_answer_splits_without_losing_text_or_utf16_ranges(self):
+        source = "**" + "😀" * 3000 + "**\n\n```python\n" + "print(42)\n" * 900 + "```"
+        whole, _ = telegram_text(source)
+        chunks = list(telegram_messages(source))
+        self.assertGreater(len(chunks), 2)
+        self.assertEqual("".join(text for text, _ in chunks), whole)
+        for text, entities in chunks:
+            length = len(text.encode("utf-16-le")) // 2
+            self.assertLessEqual(length, 4096)
+            for entity in entities:
+                self.assertLessEqual(entity["offset"] + entity["length"], length)
+        self.assertEqual(chunks[0][1], [{"type": "bold", "offset": 0, "length": 4096}])
+        self.assertTrue(all(entity.get("language") == "python"
+                            for _, entities in chunks for entity in entities if entity["type"] == "pre"))
 
     def test_actual_payload_uses_entities_and_verifies_visible_text(self):
         request = DirectBusinessMessage("connection", 22, 22, 7, 8, "synthetic input")

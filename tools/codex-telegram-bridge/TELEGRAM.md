@@ -202,6 +202,38 @@ turn, including while a turn is active. `/new` replaces the selected thread in
 the current authorization, waiting for the terminal event of any interrupted
 turn before opening the new conversation. It preserves the authorization's
 deadline, reply count and message watermark. The previous Codex thread remains
-in its normal local history. A prompt is marked pending in the binding before
+in its normal local history. `/status` also reports the current queue size. A prompt is marked pending in the binding before
 model dispatch and cleared only after an observed terminal event. The bridge
 keeps no transcript or bot token in this record.
+
+
+## Message delivery reliability
+
+Automatic sessions maintain a bounded in-memory inbox for the paired chat.
+Polling uses Telegram update offsets, acknowledging observed updates as the
+next poll advances. The inbox retains pending requests discovered in a poll
+while Codex is busy or while a response is being delivered. The encrypted
+binding retains the existing message watermark and pending-turn state; the
+inbox itself is discarded at process exit. This allows queued requests to be
+processed in order even when a later `/status` command has advanced the
+watermark. `/stop`, `/new` and `/quit` take priority and clear waiting requests.
+Messages received before a new launch are discarded by the existing startup
+drain. Capacity is 50 pending messages, after which the session stops.
+
+Final answer items have a rendering limit of 32,768 characters per item (the
+existing last-three-item limit still applies). The bridge renders Markdown
+before splitting the visible text at Unicode character boundaries, preferring
+nearby line breaks, with at most 4096 UTF-16 units and 100 formatting entities
+per outgoing message. Formatting spans crossing a boundary are rebased to the
+new message. Each part is verified against the current session scope before
+sending and its returned visible text is checked.
+
+Transient network errors, server failures and rate limits on active-session
+update polling get up to five attempts with exponential backoff; connection
+metadata reads get up to three attempts.
+Outgoing messages are attempted once because a transport failure can leave
+delivery uncertain. A confirmed terminal model event is handled independently
+from whether subsequent Telegram delivery succeeds. Session completion,
+operator shutdown, expiry and processing failures produce a best-effort
+notification to the same verified private chat. A revoked or changed
+connection prevents notification delivery.

@@ -15,7 +15,7 @@ import time
 from app_server import AppServer, ProtocolError, DEVELOPMENT_NETWORK_HOSTS
 from binding import BindingError, BindingStore, ChatBinding, SavedConversation
 from bridge import ApprovalNotice, Bridge, Message, MockAdapter, render
-from telegram_format import telegram_text
+from telegram_format import telegram_messages, telegram_text
 from chat_automation import DirectBusinessMessage, DirectMessageError, direct_business_message, require_direct_business_message
 from check_telegram_bot import (BotCheckError, TelegramRequestError, _connection_identity, _connection_status, _post, _request,
                                 check_bot, check_bot_identity, read_bot_token)
@@ -69,6 +69,10 @@ class TurnInterrupted(BotCheckError):
     pass
 
 
+class QueueFull(BotCheckError):
+    pass
+
+
 def _validate_prompt_text(prompt):
     if not prompt.strip() or len(prompt) > 4096:
         raise BotCheckError("Request is empty or oversized")
@@ -110,7 +114,7 @@ def find_request(updates, marker: str) -> DirectBusinessMessage | None:
 
 
 def find_bound_command(updates, anchor: DirectBusinessMessage | ChatBinding, after: int, command: str | None,
-                       *, after_message_id=0) -> DirectBusinessMessage | None:
+                       *, after_message_id=0, allow_multiple_prompts=False) -> DirectBusinessMessage | None:
     """Select text, a reserved control, or a message without text from the bound chat."""
     if not isinstance(updates, list) or len(updates) >= 100:
         raise BotCheckError("Telegram update queue is ambiguous or full")
@@ -148,7 +152,7 @@ def find_bound_command(updates, anchor: DirectBusinessMessage | ChatBinding, aft
             _validate_prompt_text(_follow_up_text(candidate.text))
         matches.add(candidate)
     if len(matches) > 1:
-        if command is None:
+        if command is None or (command == "/prompt" and allow_multiple_prompts):
             return min(matches, key=lambda message: message.update_id)
         if command in _CONTROL_COMMANDS:
             return max(matches, key=lambda message: message.update_id)
@@ -156,20 +160,78 @@ def find_bound_command(updates, anchor: DirectBusinessMessage | ChatBinding, aft
     return next(iter(matches), None)
 
 
-def _request_updates(token, params):
+def _request_updates(token, params, *, attempts=3, deadline=None):
     # Repeating the same getUpdates request is safe. A sendMessage request may
     # already have succeeded despite a transport failure and must not be retried.
-    for attempt in range(3):
+    for attempt in range(attempts):
+        if deadline is not None:
+            _check_deadline(deadline)
         try:
             return _request(token, "getUpdates", params)
         except TelegramRequestError as error:
-            if not error.retryable or attempt == 2:
+            if not error.retryable or attempt == attempts - 1:
                 raise
-            time.sleep(attempt + 1)
+            delay = 2 ** attempt
+            if deadline is not None:
+                delay = min(delay, max(0, deadline - time.monotonic()))
+            time.sleep(delay)
 
 
-def _poll(token, timeout=0):
-    return _request_updates(token, {"allowed_updates": _UPDATE_TYPES, "timeout": timeout})
+def _poll(token, timeout=0, *, offset=None, deadline=None):
+    params = {"allowed_updates": _UPDATE_TYPES, "timeout": timeout}
+    if offset is not None:
+        params.update(offset=offset, limit=20)
+    return _request_updates(token, params, attempts=5 if offset is not None else 3, deadline=deadline)
+
+
+class SessionInbox:
+    """Bounded, in-memory delivery queue within the locally authorized chat."""
+
+    def __init__(self, binding, after, deadline=None):
+        self.binding = binding
+        self.deadline = deadline
+        self.after = after
+        self.latest = after
+        self.pending = {}
+
+    def poll(self, token, timeout=0):
+        updates = _poll(token, timeout=0 if self.pending else timeout, offset=self.latest + 1, deadline=self.deadline)
+        if not isinstance(updates, list) or len(updates) >= 100:
+            raise BotCheckError("Telegram update queue is ambiguous or full")
+        if any(not isinstance(update, dict) or type(update.get("update_id")) is not int for update in updates):
+            raise BotCheckError("Invalid Telegram update identifier")
+        events = []
+        for update in sorted(updates, key=lambda item: item["update_id"]):
+            identifier = update["update_id"]
+            if identifier in self.pending and self.pending[identifier] != update:
+                raise BotCheckError("A queued Telegram message changed")
+            if identifier <= self.latest:
+                continue
+            self.latest = identifier
+            raw = update.get("business_message")
+            if (isinstance(raw, dict) and raw.get("business_connection_id") == self.binding.connection_id
+                    and isinstance(raw.get("chat"), dict) and raw["chat"].get("id") == self.binding.chat_id
+                    and isinstance(raw.get("from"), dict) and raw["from"].get("id") == self.binding.operator_id
+                    and type(raw.get("message_id")) is int and raw["message_id"] > self.binding.last_message_id):
+                self.pending[identifier] = update
+            else:
+                events.append(update)
+        if len(self.pending) > 50:
+            raise QueueFull("Session message queue is full (50 messages)")
+        return [*self.pending.values(), *events]
+
+    def consume(self, request):
+        self.pending.pop(request.update_id, None)
+
+    def clear(self):
+        self.pending.clear()
+
+    def discard_decisions(self):
+        for identifier, update in list(self.pending.items()):
+            text = update["business_message"].get("text")
+            if isinstance(text, str) and text.strip().partition(" ")[0] in {"/approve", "/deny"}:
+                del self.pending[identifier]
+
 
 
 def _discard_pending_updates(token, binding=None):
@@ -229,6 +291,8 @@ def _verify_binding(token, binding: ChatBinding, bot_id: int):
     try:
         _, status = _connection_identity(token, binding.connection_id, expected_owner=binding.account_id,
                                          incoming_sender=binding.operator_id)
+    except TelegramRequestError:
+        raise
     except BotCheckError:
         raise BotCheckError("Saved connection no longer verifies; use --pair after reconnecting locally") from None
     if not status.active or not status.can_reply or status.extra_rights:
@@ -291,12 +355,16 @@ def _verify_updates(updates, request: DirectBusinessMessage, *, anchor=None):
             raise BotCheckError("Connection or message changed during local review")
 
 
-def _verify_current(token, request: DirectBusinessMessage, deadline, *, anchor=None, binding=None):
+def _verify_current(token, request: DirectBusinessMessage, deadline, *, anchor=None, binding=None, inbox=None):
     _check_deadline(deadline)
-    updates = _poll(token)
+    updates = inbox.poll(token) if inbox is not None else _poll(token)
     _verify_updates(updates, request, anchor=anchor)
     if find_bound_command(updates, request, request.update_id, "/quit") is not None:
         raise OperatorFinished("Telegram operator closed the session.")
+    if inbox is not None:
+        new = find_bound_command(updates, request, request.update_id, "/new")
+        if new is not None:
+            raise NewConversationRequested(new)
     stop = find_bound_command(updates, request, request.update_id, "/stop")
     if stop is not None:
         raise OperatorStopped(stop.update_id, stop.message_id)
@@ -344,8 +412,8 @@ async def run_session_prompt(bridge: Bridge, prompt: str, message_id: str) -> st
     if "Turn completed." not in bridge.adapter.messages or not bridge.completed_answers:
         raise BotCheckError("Codex did not complete the reviewed request")
     answer = "\n\n".join(bridge.completed_answers)
-    if not answer.strip() or len(answer.encode("utf-16-le")) // 2 > 4096:
-        raise BotCheckError("Answer is empty or too long for one Telegram message")
+    if not answer.strip():
+        raise BotCheckError("Answer is empty")
     return answer
 
 
@@ -354,8 +422,7 @@ async def run_reviewed_prompt(workspace: Path, prompt: str) -> str:
         return await run_session_prompt(bridge, prompt, "1")
 
 
-def _deliver_text(token, request: DirectBusinessMessage, text, *, markdown=False):
-    entities = []
+def _deliver_text(token, request: DirectBusinessMessage, text, *, markdown=False, entities=None):
     if markdown:
         text, entities = telegram_text(text)
     payload = {
@@ -373,6 +440,14 @@ def _deliver_text(token, request: DirectBusinessMessage, text, *, markdown=False
     return result["message_id"]
 
 
+def _deliver_answer(token, request, answer, deadline, *, anchor=None, binding=None, inbox=None):
+    if not answer.strip() or render(answer, limit=len(answer)) != answer:
+        raise BotCheckError("Answer contains unsupported control characters")
+    for text, entities in telegram_messages(answer):
+        _verify_current(token, request, deadline, anchor=anchor, binding=binding, inbox=inbox)
+        _deliver_text(token, request, text, entities=entities)
+
+
 def _send_approval_notice(token, request, notice: ApprovalNotice, deadline, *, text=None):
     if text is None:
         text = _APPROVAL_MESSAGES.get((notice.category, notice.outcome))
@@ -384,6 +459,7 @@ def _send_approval_notice(token, request, notice: ApprovalNotice, deadline, *, t
     status = _connection_status(token, request.connection_id, incoming_sender=request.operator_id)
     if not status.active or not status.can_reply or status.extra_rights:
         raise BotCheckError("Connection permissions changed before approval notification")
+    _check_deadline(deadline)
     return _deliver_text(token, request, text)
 
 
@@ -395,6 +471,7 @@ def _send_typing(token, request, deadline):
         return False
     if not status.active or not status.can_reply or status.extra_rights:
         raise BotCheckError("Connection permissions changed during the turn")
+    _check_deadline(deadline)
     try:
         return _post(token, "sendChatAction", {"business_connection_id": request.connection_id,
                                               "chat_id": request.chat_id, "action": "typing"}) is True
@@ -402,7 +479,7 @@ def _send_typing(token, request, deadline):
         return False
 
 
-def _send_session_status(token, request, bridge, deadline, completed, turns, persistent, binding):
+def _send_session_status(token, request, bridge, deadline, completed, turns, persistent, binding, *, queued=None):
     _check_deadline(deadline)
     owner = {"expected_owner": binding.account_id} if binding is not None else {}
     status = _connection_status(token, request.connection_id, incoming_sender=request.operator_id, **owner)
@@ -414,6 +491,9 @@ def _send_session_status(token, request, bridge, deadline, completed, turns, per
     remaining = max(0, int((deadline - time.monotonic() + 59) // 60))
     text = (f"Codex: {state}.\nОтветов за эту сессию: {completed}/{turns}.\n"
             f"Осталось минут: {remaining}.\nКонтекст: {'сохраняется в Codex' if persistent else 'временный диалог'}.")
+    if queued is not None:
+        text += f"\nСообщений в очереди: {queued}."
+    _check_deadline(deadline)
     _deliver_text(token, request, text)
 
 
@@ -432,7 +512,7 @@ async def _poll_local_file_review(bridge):
 
 
 async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMessage, prompt: str, deadline, anchor,
-                               *, remote_review=False, binding=None, on_status=None):
+                               *, remote_review=False, binding=None, on_status=None, inbox=None):
     """Monitor scoped stop controls and decisions for the active turn."""
     turn = asyncio.create_task(run_session_prompt(bridge, prompt, str(request.message_id)))
     poll_task = None
@@ -481,8 +561,13 @@ async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMes
             if done and not notices:
                 return await result()
             _check_deadline(deadline)
-            poll_task = asyncio.create_task(asyncio.to_thread(_poll, token))
-            updates = await asyncio.shield(poll_task)
+            poll_task = asyncio.create_task(asyncio.to_thread(inbox.poll if inbox is not None else _poll, token))
+            try:
+                updates = await asyncio.wait_for(asyncio.shield(poll_task), timeout=max(0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                _check_deadline(deadline)
+                raise
+            _check_deadline(deadline)
             _verify_updates(updates, request, anchor=anchor)
             quit_message = find_bound_command(updates, anchor, request.update_id, "/quit")
             stop = find_bound_command(updates, anchor, request.update_id, "/stop")
@@ -516,9 +601,19 @@ async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMes
                     approve = find_bound_command(updates, anchor, request.update_id, f"/approve {code}", after_message_id=notice_id)
                     decision = deny or approve
                     if decision is not None:
-                        await asyncio.to_thread(_verify_current, token, decision, deadline, anchor=anchor, binding=binding)
+                        try:
+                            await asyncio.to_thread(_verify_current, token, decision, deadline, anchor=anchor, binding=binding, inbox=inbox)
+                        except (OperatorStopped, OperatorFinished, NewConversationRequested):
+                            if inbox is None:
+                                raise
+                            # The control was captured in the inbox during verification.
+                            # Let the normal interrupt path wait for the terminal event.
+                            await send_notices(notices)
+                            continue
                         await bridge.decide_local_file_review(code, accept=deny is None)
                         published_review = None
+                        if inbox is not None:
+                            inbox.discard_decisions()
             await send_notices(notices + bridge.drain_approval_notices())
             if done:
                 return await result()
@@ -544,12 +639,11 @@ async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMes
 
 
 def _send_reviewed_answer(token, request: DirectBusinessMessage, answer: str, deadline, *, anchor=None, binding=None):
-    if not answer.strip() or len(answer.encode("utf-16-le")) // 2 > 4096 or render(answer, limit=4096) != answer:
-        raise BotCheckError("Answer cannot be presented as one reviewed plain-text message")
+    if not answer.strip() or render(answer, limit=len(answer)) != answer:
+        raise BotCheckError("Answer cannot be presented as reviewed text")
     if input("Type SEND to approve this exact answer for the same private chat: ") != "SEND":
         raise BotCheckError("Local answer review cancelled")
-    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
-    _deliver_text(token, request, answer, markdown=True)
+    _deliver_answer(token, request, answer, deadline, anchor=anchor, binding=binding)
 
 
 def _prepare_review(token: str, workspace: Path, turns: int, *, identity=None, dialog_test=False, chat_only=False,
@@ -598,10 +692,12 @@ def _restore_filter(token):
         print(f"Could not restore the connection-only update filter ({error}).", file=sys.stderr)
 
 
-def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=None, automatic=False):
+def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=None, automatic=False, inbox=None):
     _check_deadline(deadline)
     scope = anchor or binding
     after_message_id = binding.last_message_id if binding is not None else 0
+    if inbox is not None:
+        after, after_message_id = inbox.after, inbox.binding.last_message_id
     if automatic and scope is None:
         raise BotCheckError("Automatic polling requires a paired private chat")
     if scope is None:
@@ -616,7 +712,7 @@ def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=
     attempt = 0
     while automatic or attempt < 3:
         _check_deadline(deadline)
-        updates = _poll(token, timeout=3)
+        updates = inbox.poll(token, timeout=3) if inbox is not None else _poll(token, timeout=3)
         if scope is not None:
             if not isinstance(updates, list) or len(updates) >= 100:
                 raise BotCheckError("Telegram update queue is ambiguous or full")
@@ -635,13 +731,13 @@ def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=
             if find_bound_command(updates, scope, after, "/quit", after_message_id=after_message_id) is not None:
                 raise OperatorFinished("Telegram operator closed the session.")
             stop = find_bound_command(updates, scope, after, "/stop", after_message_id=after_message_id)
-            if stop is not None:
+            new = find_bound_command(updates, scope, after, "/new", after_message_id=after_message_id)
+            if stop is not None and (new is None or inbox is None):
                 raise OperatorStopped(stop.update_id, stop.message_id)
             status = find_bound_command(updates, scope, after, "/status", after_message_id=after_message_id)
-            new = find_bound_command(updates, scope, after, "/new", after_message_id=after_message_id)
             request = new
             if request is None:
-                prompt = find_bound_command(updates, scope, after, "/prompt", after_message_id=after_message_id)
+                prompt = find_bound_command(updates, scope, after, "/prompt", after_message_id=after_message_id, allow_multiple_prompts=inbox is not None)
                 media = find_bound_command(updates, scope, after, None, after_message_id=after_message_id)
                 request = min((item for item in (status, prompt, media) if item is not None),
                               key=lambda item: item.update_id, default=None)
@@ -658,7 +754,7 @@ def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=
     if scope is not None and (request.connection_id, request.chat_id, request.operator_id) != (
             scope.connection_id, scope.chat_id, scope.operator_id):
         raise BotCheckError("Follow-up is outside the authorized session chat")
-    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+    _verify_current(token, request, deadline, anchor=anchor, binding=binding, inbox=inbox)
     if request.text is None:
         return request, None
     return request, request.text[len(marker) + 1:] if scope is None else _follow_up_text(request.text)
@@ -679,17 +775,17 @@ def _confirm_answer(token, request, answer, deadline, *, anchor=None, binding=No
     print("Reviewed answer sent and verified by Telegram.")
 
 
-async def _run_dialog_test(token, bridge, request, prompt, deadline, *, anchor, binding):
+async def _run_dialog_test(token, bridge, request, prompt, deadline, *, anchor, binding, inbox=None):
     expected = _DIALOG_TEST_CASES.get(prompt.casefold())
     if expected is None:
         answer = _DIALOG_TEST_HELP
     else:
         # Remote text never becomes a model instruction in this test mode.
         synthetic_prompt = f"For a synthetic dialogue test, respond with exactly this text and use no tools: {expected}"
-        answer = await run_monitored_prompt(token, bridge, request, synthetic_prompt, deadline, anchor)
+        answer = await run_monitored_prompt(token, bridge, request, synthetic_prompt, deadline, anchor, inbox=inbox)
         if answer != expected:
             raise BotCheckError("Codex did not produce the expected test reply")
-    _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+    _verify_current(token, request, deadline, anchor=anchor, binding=binding, inbox=inbox)
     _deliver_text(token, request, answer)
     print("Dialog test reply sent and verified by Telegram.", flush=True)
 
@@ -707,6 +803,14 @@ def run_reviewed_exchange(token: str, workspace: Path):
         _confirm_answer(token, request, answer, deadline)
     finally:
         _restore_filter(token)
+
+
+def _notify_session(token, binding, text):
+    try:
+        _verify_binding(token, binding, binding.bot_id)
+        _deliver_text(token, binding, text)
+    except BotCheckError as error:
+        print(f"Could not deliver session notification ({error}).", file=sys.stderr)
 
 
 async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, binding_store=None, re_pair=False,
@@ -733,6 +837,8 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
     seen = set()
     last_update_id = 0
     binding = None
+    inbox = None
+    session_ready = False
     try:
         if binding_store is None:
             _poll(token)
@@ -748,6 +854,8 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                     binding = binding.advance(old_message_id)
                     binding_store.save(binding)
                 print("Saved private chat binding verified.")
+        if automatic:
+            inbox = SessionInbox(binding, last_update_id, deadline)
         saved = None
         if resume:
             saved = binding.conversation
@@ -771,13 +879,15 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
 
         def record_message(request):
             nonlocal anchor, binding, last_update_id
-            if request.message_id in seen or request.update_id <= last_update_id:
+            if request.message_id in seen or (inbox is None and request.update_id <= last_update_id):
                 raise BotCheckError("Message was already processed in this session")
             if anchor is None:
                 anchor = request
             seen.add(request.message_id)
-            last_update_id = request.update_id
-            if binding is not None:
+            last_update_id = max(last_update_id, request.update_id)
+            if inbox is not None:
+                inbox.consume(request)
+            if binding is not None and request.message_id > binding.last_message_id:
                 binding = binding.advance(request.message_id)
                 binding_store.save(binding)
 
@@ -787,6 +897,7 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                 binding = replace(binding, conversation=conversation)
                 binding_store.save(binding)
 
+        session_ready = automatic
         async with AsyncExitStack() as stack:
             bridge = await stack.enter_async_context(open_session(saved.thread_id if saved else None))
             if saved is not None:
@@ -796,37 +907,43 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
 
             async def active_status(request, active_bridge):
                 record_message(request)
-                await asyncio.to_thread(_send_session_status, token, request, active_bridge, deadline, completed, turns, resume, binding)
+                await asyncio.to_thread(_send_session_status, token, request, active_bridge, deadline, completed, turns, resume, binding,
+                                        queued=len(inbox.pending) if inbox is not None else None)
 
             async def start_new(request):
                 nonlocal bridge
+                if inbox is not None:
+                    inbox.clear()
                 await stack.aclose()
                 bridge = await stack.enter_async_context(open_session())
                 if resume:
                     save_conversation(SavedConversation(str(workspace), workspace_read_only, tuple(sorted(set(network_hosts)))))
-                _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+                _verify_current(token, request, deadline, anchor=anchor, binding=binding, inbox=inbox)
                 _deliver_text(token, request, "Codex: начат новый диалог.")
 
             while completed < turns:
                 try:
+                    if inbox is not None:
+                        inbox.discard_decisions()
                     incoming = _receive_reviewed_request(token, deadline, anchor=anchor, after=last_update_id,
-                                                         binding=binding, automatic=automatic)
+                                                         binding=binding, automatic=automatic, inbox=inbox)
                     if incoming is None:
                         return
                     request, prompt = incoming
                     record_message(request)
                     if request.text is not None and request.text.strip() == "/status":
-                        _send_session_status(token, request, bridge, deadline, completed, turns, resume, binding)
+                        _send_session_status(token, request, bridge, deadline, completed, turns, resume, binding,
+                                             queued=len(inbox.pending) if inbox is not None else None)
                         continue
                     if request.text is not None and request.text.strip() == "/new":
                         await start_new(request)
                         continue
                     if prompt is None:
-                        _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+                        _verify_current(token, request, deadline, anchor=anchor, binding=binding, inbox=inbox)
                         _deliver_text(token, request, _UNSUPPORTED_MEDIA_REPLY)
                         continue
                     if dialog_test:
-                        await _run_dialog_test(token, bridge, request, prompt, deadline, anchor=anchor, binding=binding)
+                        await _run_dialog_test(token, bridge, request, prompt, deadline, anchor=anchor, binding=binding, inbox=inbox)
                     elif chat_only or workspace_agent:
                         review = {"remote_review": True, "binding": binding} if workspace_agent else {}
                         if resume:
@@ -834,15 +951,13 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                             save_conversation(replace(binding.conversation, thread_id=bridge.thread_id, pending=True))
                         try:
                             answer = await run_monitored_prompt(token, bridge, request, prompt, deadline, anchor,
-                                                               on_status=active_status, **review)
+                                                               on_status=active_status, inbox=inbox, **review)
                         finally:
                             if resume and any(message in bridge.adapter.messages for message in (
                                     "Turn completed.", "Turn interrupted.", "Turn failed.")):
                                 save_conversation(replace(binding.conversation, pending=False))
-                        if render(answer, limit=4096) != answer:
-                            raise BotCheckError("Answer contains unsupported control characters")
-                        _verify_current(token, request, deadline, anchor=anchor, binding=binding)
-                        _deliver_text(token, request, answer, markdown=True)
+                        inbox.discard_decisions()
+                        _deliver_answer(token, request, answer, deadline, anchor=anchor, binding=binding, inbox=inbox)
                         print("Codex reply sent and verified by Telegram.", flush=True)
                     else:
                         _confirm_prompt(token, request, prompt, deadline, anchor=anchor, binding=binding)
@@ -853,6 +968,8 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                     record_message(new.request)
                     await start_new(new.request)
                 except OperatorStopped as stopped:
+                    if inbox is not None:
+                        inbox.clear()
                     last_update_id = max(last_update_id, stopped.update_id)
                     if binding is not None and stopped.message_id is not None and stopped.message_id > binding.last_message_id:
                         binding = binding.advance(stopped.message_id)
@@ -860,7 +977,31 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                     if bridge.state != "idle":
                         raise BotCheckError("Codex did not return to idle after stop")
                     print("Current turn stopped. Conversation remains open.")
+                    if automatic:
+                        _notify_session(token, binding, "Codex: ход остановлен, очередь очищена.")
             print(f"Session completed after {completed} {'reply' if completed == 1 else 'replies'}.", flush=True)
+        if session_ready:
+            _notify_session(token, binding, "Сессия Codex завершена: достигнут лимит ответов.")
+    except OperatorFinished:
+        if session_ready:
+            _notify_session(token, binding, "Сессия Codex завершена по команде /quit.")
+        raise
+    except SessionExpired:
+        if session_ready:
+            _notify_session(token, binding, "Сессия Codex завершена: истекло время.")
+        raise
+    except (BotCheckError, BindingError, ProtocolError, OSError, ValueError, TimeoutError) as error:
+        if session_ready:
+            if isinstance(error, QueueFull):
+                reason = "очередь превысила лимит 50 сообщений"
+            elif isinstance(error, TelegramRequestError):
+                reason = "ошибка связи с Telegram; последний ответ мог быть доставлен частично"
+            elif isinstance(error, ProtocolError):
+                reason = "ошибка Codex App Server"
+            else:
+                reason = "ошибка обработки запроса"
+            _notify_session(token, binding, f"Сессия Codex остановлена: {reason}. Подробности в локальном терминале.")
+        raise
     finally:
         _restore_filter(token)
 

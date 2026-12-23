@@ -18,7 +18,9 @@ include command and reason details, and a typing indicator is refreshed during
 active turns. The optional network mode uses a native Codex proxy and explicitly
 selected public development hosts.
 The workspace agent can resume its own saved Codex conversation and supports
-`/status` and `/new` in the paired Telegram chat.
+`/status` and `/new` in the paired Telegram chat. Automatic sessions now queue
+new messages while Codex is busy, split long formatted replies, retry temporary
+Telegram read failures, and report session completion or errors in the chat.
 
 ## Running the local prototype
 
@@ -256,18 +258,34 @@ behavior.
 The default workspace session limit is 20 completed replies and 60 minutes.
 Use `--turns` (1–50) and `--minutes` (1–120) to specify other limits. In Telegram:
 
-- `/status` reports the current agent state, reply count, time remaining and
+- `/status` reports the current agent state, reply count, time remaining, queue size and
   whether the context is saved, including during an active turn.
 - `/new` starts a new conversation in the same workspace, interrupting a current
   turn first and waiting for Codex to confirm it has stopped. The local session's
   time and reply limits continue to apply.
-- `/stop` interrupts the current turn. `/quit` ends the locally authorized
-  session.
+- `/stop` interrupts the current turn and clears queued messages. `/quit` ends
+  the locally authorized session. `/new` also clears queued messages.
 
 If the saved workspace or permissions differ, or a previous turn has no
 confirmed terminal event, use the local `--resume --new-session` option to
 explicitly start over. Old pending Telegram updates are discarded at startup,
 and previously handled prompts are never automatically replayed.
+
+During automatic sessions (`--agent`, `--chat`, and `--dialog-test`), messages
+received while Codex is busy wait in an in-memory queue and are handled in
+Telegram update order. Session controls take priority over waiting prompts.
+The queue is limited to 50 pending messages; exceeding the limit stops the
+session with an error notification. Pending messages are discarded when the
+session ends or the process restarts. Long replies are rendered once and sent
+in successive messages of at most 4096 UTF-16 units with adjusted formatting
+ranges. All parts of one response count as a single completed reply.
+
+Temporary Telegram polling failures get up to five attempts during an active
+session; connection metadata reads get up to three attempts. A failed message delivery remains uncertain, so the bridge
+ends the session rather than automatically repeating the send or the prompt.
+The bridge reports `/quit`, the time or reply limit, and processing failures
+to the bound chat when the connection can still be verified. If notification
+delivery fails, the local terminal reports it.
 
 For new messages from the bound operator, the bridge forwards the visible
 `text` field without interpreting Telegram formatting, embedded link metadata,

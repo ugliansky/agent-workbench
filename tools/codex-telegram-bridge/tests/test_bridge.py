@@ -15,7 +15,8 @@ from bridge import ApprovalNotice, Bridge, Message, MockAdapter, render
 from chat_automation import ChatAutomationMock, ChatScope, DirectBusinessMessage
 from state import SessionStore, StateError
 from check_telegram_bot import ConnectionStatus
-from reviewed_telegram import NewConversationRequested, OperatorStopped, reviewed_session, run_reviewed_prompt, run_session_prompt, run_monitored_prompt
+from binding import BindingStore, ChatBinding
+from reviewed_telegram import NewConversationRequested, OperatorStopped, reviewed_session, run_reviewed_conversation, run_reviewed_prompt, run_session_prompt, run_monitored_prompt
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -240,6 +241,47 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             second = await run_session_prompt(bridge, "second", "2")
             self.assertEqual((first, second), ("Reply 1: first", "Reply 2: second"))
             self.assertEqual(bridge.thread_id, thread_id)
+
+    async def test_long_final_answer_reaches_telegram_layer_without_old_truncation(self):
+        async with reviewed_session(self.workspace) as bridge:
+            prompt = "a" * 4096
+            answer = await run_session_prompt(bridge, prompt, "1")
+            self.assertEqual(answer, "Reply 1: " + prompt)
+
+    async def test_stop_with_queued_messages_discards_them_and_allows_next_prompt(self):
+        def message(number, text):
+            return {"update_id": number, "business_message": {
+                "business_connection_id": "test-connection", "message_id": number, "date": 1001,
+                "from": {"id": 22, "is_bot": False}, "chat": {"id": 22, "type": "private"}, "text": text,
+            }}
+
+        polls = iter([[message(8, "hold")], [],
+                      [message(9, "discard one"), message(10, "discard two")],
+                      [message(11, "/stop")], [message(12, "after stop")]])
+        sent = []
+        status = ConnectionStatus(True, True, ())
+
+        def post(_token, _method, payload):
+            sent.append(payload["text"])
+            return {**payload, "chat": {"id": 22}, "message_id": 100 + len(sent)}
+
+        root = self.workspace.parent
+        with (BindingStore(root / "binding", root / "keys") as store,
+              patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+              patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+              patch("reviewed_telegram._discard_pending_updates", return_value=(7, 7)),
+              patch("reviewed_telegram._poll", side_effect=lambda *args, **kwargs: next(polls, [])),
+              patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+              patch("reviewed_telegram._connection_status", return_value=status),
+              patch("reviewed_telegram._post", side_effect=post),
+              patch("reviewed_telegram._STOP_POLL_SECONDS", 0.01),
+              patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+            store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+            await asyncio.wait_for(run_reviewed_conversation("synthetic-token", self.workspace, 1,
+                                                            binding_store=store, chat_only=True), timeout=5)
+            self.assertEqual(store.load().last_message_id, 12)
+        self.assertEqual(sent, ["Codex: ход остановлен, очередь очищена.", "Reply 2: after stop",
+                                "Сессия Codex завершена: достигнут лимит ответов."])
 
     async def test_bound_telegram_stop_interrupts_active_reviewed_turn(self):
         anchor = DirectBusinessMessage("test-connection", 22, 22, 1, 7, "CODEX REQUEST test hold")

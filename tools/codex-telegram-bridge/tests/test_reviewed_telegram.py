@@ -10,11 +10,12 @@ from unittest.mock import AsyncMock, patch
 from check_telegram_bot import BotCheckError, TelegramRequestError, ConnectionStatus
 from bridge import ApprovalNotice
 from binding import BindingStore, ChatBinding
-from reviewed_telegram import OperatorStopped, SessionExpired, find_request, find_bound_command, run_reviewed_exchange, run_reviewed_conversation, _DIALOG_TEST_HELP, _check_deadline, _poll, _prepare_review, _restore_filter, _run_dialog_test, _send_approval_notice, _send_typing, _verify_current
+from reviewed_telegram import OperatorFinished, OperatorStopped, QueueFull, SessionExpired, SessionInbox, _deliver_answer, _notify_session, find_request, find_bound_command, run_reviewed_exchange, run_reviewed_conversation, _DIALOG_TEST_HELP, _check_deadline, _poll, _prepare_review, _restore_filter, _run_dialog_test, _send_approval_notice, _send_typing, _verify_current
 
 
 MARKER = "CODEX REQUEST test-marker"
 TOKEN = "123456:synthetic_token"
+LIMIT_NOTICE = "Сессия Codex завершена: достигнут лимит ответов."
 
 
 def update(text=MARKER + " Explain a pine tree.", **changes):
@@ -107,7 +108,7 @@ class ReviewedTelegramTests(unittest.TestCase):
                     return store.load().conversation, sent
 
             first, replies = launch([update("First question", message_id=8) | {"update_id": 8}])
-            self.assertEqual(replies, ["Reply to First question"])
+            self.assertEqual(replies, ["Reply to First question", LIMIT_NOTICE])
             second, replies = launch([update("/status", message_id=9) | {"update_id": 9},
                                       update("Second question", message_id=10) | {"update_id": 10}])
             self.assertEqual(first.thread_id, second.thread_id)
@@ -117,7 +118,7 @@ class ReviewedTelegramTests(unittest.TestCase):
             third, replies = launch([update("/new", message_id=11) | {"update_id": 11},
                                      update("Fresh question", message_id=12) | {"update_id": 12}])
             self.assertNotEqual(third.thread_id, second.thread_id)
-            self.assertEqual(replies, ["Codex: начат новый диалог.", "Reply to Fresh question"])
+            self.assertEqual(replies, ["Codex: начат новый диалог.", "Reply to Fresh question", LIMIT_NOTICE])
             self.assertEqual(opened[1][0], first.thread_id)
             self.assertIsNone(opened[-1][0])
 
@@ -150,6 +151,15 @@ class ReviewedTelegramTests(unittest.TestCase):
             self.assertEqual(_poll(TOKEN), [update()])
             self.assertEqual(request.call_args_list[0], request.call_args_list[1])
             sleep.assert_called_once_with(1)
+
+    def test_session_poll_recovers_from_longer_temporary_outage_at_same_offset(self):
+        failure = TelegramRequestError("network unavailable", retryable=True)
+        with (patch("reviewed_telegram._request", side_effect=[failure] * 4 + [[update()]]) as request,
+              patch("reviewed_telegram.time.sleep") as sleep):
+            self.assertEqual(_poll(TOKEN, offset=8), [update()])
+            self.assertEqual(request.call_count, 5)
+            self.assertTrue(all(call == request.call_args_list[0] for call in request.call_args_list))
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 8])
 
     def test_filter_restore_retries_with_a_single_update_limit(self):
         with (patch("reviewed_telegram._request", side_effect=[TelegramRequestError("temporary failure", retryable=True), []]) as request,
@@ -421,7 +431,7 @@ class ReviewedTelegramTests(unittest.TestCase):
             workspace.mkdir()
             status = ConnectionStatus(True, True, ())
             sent = [{"business_connection_id": "test-connection", "chat": {"id": 22}, "message_id": number,
-                     "text": answer} for number, answer in ((101, "Привет!"), (102, _DIALOG_TEST_HELP))]
+                     "text": answer} for number, answer in ((101, "Привет!"), (102, _DIALOG_TEST_HELP), (103, LIMIT_NOTICE))]
             with (BindingStore(root / "state", root / "keys") as store,
                   patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
                   patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
@@ -441,7 +451,7 @@ class ReviewedTelegramTests(unittest.TestCase):
                 self.assertEqual(store.load().last_message_id, 9)
                 model.assert_awaited_once()
                 self.assertEqual(model.call_args.args[3], "For a synthetic dialogue test, respond with exactly this text and use no tools: Привет!")
-                self.assertEqual([call.args[2]["text"] for call in outbound.call_args_list], ["Привет!", _DIALOG_TEST_HELP])
+                self.assertEqual([call.args[2]["text"] for call in outbound.call_args_list], ["Привет!", _DIALOG_TEST_HELP, LIMIT_NOTICE])
 
     def test_dialog_test_rejects_unexpected_model_output(self):
         request = find_bound_command([update("Привет")], ChatBinding(123, 11, "test-connection", 22, 22, 1), 0, "/prompt")
@@ -460,15 +470,143 @@ class ReviewedTelegramTests(unittest.TestCase):
                     asyncio.run(run_reviewed_conversation(TOKEN, workspace, 1, binding_store=object(), dialog_test=True))
                 check.assert_not_called()
 
+    def test_queued_prompts_survive_status_watermark_and_are_processed_in_order(self):
+        def message(number, text):
+            return update(text, message_id=number) | {"update_id": number}
+
+        first, second, third = (message(8, "one"), message(9, "two"), message(10, "three"))
+        status_message = message(11, "/status")
+        status = ConnectionStatus(True, True, ())
+        sent = []
+        processed = []
+
+        def post(_token, _method, payload):
+            sent.append(payload["text"])
+            return {**payload, "chat": {"id": 22}, "message_id": 100 + len(sent)}
+
+        @asynccontextmanager
+        async def open_session(_workspace, **_options):
+            yield SimpleNamespace(state="running", has_pending_file_review=False)
+
+        async def model(token, bridge, request, prompt, deadline, anchor, *, inbox, on_status, **_options):
+            processed.append(prompt)
+            if prompt == "one":
+                updates = inbox.poll(token)
+                control = find_bound_command(updates, anchor, request.update_id, "/status")
+                await on_status(control, bridge)
+            return "Reply " + prompt
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            with (BindingStore(root / "state", root / "keys") as store,
+                  patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+                  patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+                  patch("reviewed_telegram._discard_pending_updates", return_value=(7, 7)),
+                  patch("reviewed_telegram._poll", side_effect=[
+                      [first], [], [third, status_message, second], [second], [], [], [], [], [], [],
+                  ]) as poll,
+                  patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+                  patch("reviewed_telegram._connection_status", return_value=status),
+                  patch("reviewed_telegram._post", side_effect=post),
+                  patch("reviewed_telegram.reviewed_session", side_effect=open_session),
+                  patch("reviewed_telegram.run_monitored_prompt", side_effect=model),
+                  patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+                store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+                asyncio.run(run_reviewed_conversation(TOKEN, workspace, 3, binding_store=store, chat_only=True))
+                self.assertEqual(store.load().last_message_id, 11)
+                self.assertEqual(processed, ["one", "two", "three"])
+                self.assertIn("работаю", sent[0])
+                self.assertIn("Сообщений в очереди: 2", sent[0])
+                self.assertEqual(sent[1:], ["Reply one", "Reply two", "Reply three", LIMIT_NOTICE])
+                self.assertEqual(poll.call_args.kwargs["offset"], 12)
+
+    def test_session_notifications_for_quit_expiry_and_network_failure(self):
+        status = ConnectionStatus(True, True, ())
+        quit_message = update("/quit", message_id=8) | {"update_id": 8}
+
+        @asynccontextmanager
+        async def open_session(_workspace, **_options):
+            yield object()
+
+        for poll_result, exception_type, expected in (
+                ([quit_message], OperatorFinished, "по команде /quit"),
+                (SessionExpired("expired"), SessionExpired, "истекло время"),
+                (TelegramRequestError("unavailable", retryable=True), TelegramRequestError, "ошибка связи с Telegram")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                sent = []
+
+                def post(_token, _method, payload):
+                    sent.append(payload["text"])
+                    return {**payload, "chat": {"id": 22}, "message_id": 101}
+
+                with (BindingStore(root / "state", root / "keys") as store,
+                      patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+                      patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+                      patch("reviewed_telegram._discard_pending_updates", return_value=(7, 7)),
+                      patch("reviewed_telegram._poll", side_effect=[poll_result]),
+                      patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+                      patch("reviewed_telegram._post", side_effect=post),
+                      patch("reviewed_telegram.reviewed_session", side_effect=open_session),
+                      patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+                    store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+                    with self.assertRaises(exception_type):
+                        asyncio.run(run_reviewed_conversation(TOKEN, workspace, 2, binding_store=store, chat_only=True))
+                self.assertEqual(len(sent), 1)
+                self.assertIn(expected, sent[0])
+
+    def test_session_notification_checks_binding_before_sending(self):
+        binding = ChatBinding(123, 11, "test-connection", 22, 22, 7)
+        with (patch("reviewed_telegram._connection_identity", return_value=(11, ConnectionStatus(False, False, ()))),
+              patch("reviewed_telegram._post") as post, patch("builtins.print")):
+            _notify_session(TOKEN, binding, "Сессия завершена.")
+            post.assert_not_called()
+
+    def test_inbox_replay_and_clear(self):
+        binding = ChatBinding(123, 11, "test-connection", 22, 22, 7)
+        inbox = SessionInbox(binding, 7)
+        first = update("one", message_id=8) | {"update_id": 8}
+        second = update("two", message_id=9) | {"update_id": 9}
+        with patch("reviewed_telegram._poll", side_effect=[[second, first], [first, second], [second]]) as poll:
+            self.assertEqual(inbox.poll(TOKEN), [first, second])
+            inbox.consume(find_bound_command([first], binding, 7, "/prompt"))
+            self.assertEqual(inbox.poll(TOKEN), [second])
+            inbox.clear()
+            self.assertEqual(inbox.poll(TOKEN), [])
+            self.assertEqual([call.kwargs["offset"] for call in poll.call_args_list], [8, 10, 10])
+
+    def test_inbox_has_bounded_capacity(self):
+        binding = ChatBinding(123, 11, "test-connection", 22, 22, 7)
+        inbox = SessionInbox(binding, 7)
+        messages = [update(str(i), message_id=i) | {"update_id": i} for i in range(8, 59)]
+        with patch("reviewed_telegram._poll", side_effect=[messages[:20], messages[20:40], messages[40:]]):
+            inbox.poll(TOKEN)
+            inbox.poll(TOKEN)
+            with self.assertRaises(QueueFull):
+                inbox.poll(TOKEN)
+
+    def test_failed_outgoing_chunk_is_never_retried(self):
+        request = find_request([update()], MARKER)
+        with (patch("reviewed_telegram._verify_current") as verify,
+              patch("reviewed_telegram._deliver_text", side_effect=[1, TelegramRequestError("uncertain", retryable=True)]) as deliver):
+            with self.assertRaises(TelegramRequestError):
+                _deliver_answer(TOKEN, request, "x" * 10000, 300)
+            self.assertEqual(deliver.call_count, 2)
+            self.assertEqual(verify.call_count, 2)
+
     def test_chat_only_responds_to_media_and_relays_formatted_text_with_startup_consent(self):
         media = {**update(None, message_id=8, photo=[{"file_id": "synthetic-media"}],
                           caption="SYNTHETIC CAPTION"), "update_id": 8}
         media["business_message"].pop("text")
         unrelated = {**update(None, message_id=11, photo=[{"file_id": "other"}],
-                              chat={"id": 33, "type": "private"}, **{"from": {"id": 33, "is_bot": False}}), "update_id": 11}
+                              chat={"id": 33, "type": "private"}, **{"from": {"id": 33, "is_bot": False}}), "update_id": 9}
         question = "  Explain a pine tree. 🧑‍💻\n"
-        first = {**update(question, message_id=9, entities=[{"type": "text_link", "url": "https://example.test/tree"}]), "update_id": 9}
-        second = {**update("What about its seeds?", message_id=10), "update_id": 10}
+        first = {**update(question, message_id=9, entities=[{"type": "text_link", "url": "https://example.test/tree"}]), "update_id": 10}
+        second = {**update("What about its seeds?", message_id=10), "update_id": 11}
         session = object()
 
         @asynccontextmanager
@@ -482,7 +620,7 @@ class ReviewedTelegramTests(unittest.TestCase):
             workspace.mkdir()
             status = ConnectionStatus(True, True, ())
             answers = ["A pine is a conifer.", "Its seeds grow in cones."]
-            replies = ["Медиа пока не поддерживаются. Отправь текстовое сообщение.", *answers]
+            replies = ["Медиа пока не поддерживаются. Отправь текстовое сообщение.", *answers, LIMIT_NOTICE]
             sent = [{"business_connection_id": "test-connection", "chat": {"id": 22}, "message_id": number,
                      "text": answer} for number, answer in enumerate(replies, 101)]
             with (BindingStore(root / "state", root / "keys") as store,

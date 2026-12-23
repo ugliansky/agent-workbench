@@ -60,14 +60,15 @@ def _post(token: str, method: str, params=None):
     try:
         opener = urllib.request.build_opener(NoRedirect())
         with opener.open(request, timeout=15) as response:
-            data = response.read(65537)
-        if len(data) > 65536:
+            limit = 1048576 if method == "getUpdates" else 65536
+            data = response.read(limit + 1)
+        if len(data) > limit:
             raise BotCheckError("Unexpected Telegram response size")
         result = json.loads(data)
     except urllib.error.HTTPError as error:
         # The URL and response body may include private data. Report only the status.
         raise TelegramRequestError(f"Telegram {method} failed (HTTP {error.code})",
-                                   retryable=500 <= error.code < 600) from None
+                                   retryable=error.code == 429 or 500 <= error.code < 600) from None
     except (OSError, http.client.HTTPException):
         raise TelegramRequestError(f"Telegram {method} network request failed", retryable=True) from None
     except ValueError:
@@ -77,13 +78,26 @@ def _post(token: str, method: str, params=None):
     if result.get("ok") is not True:
         code = result.get("error_code")
         if type(code) is int and 400 <= code < 600:
-            raise TelegramRequestError(f"Telegram {method} failed (API {code})", retryable=code >= 500)
+            raise TelegramRequestError(f"Telegram {method} failed (API {code})", retryable=code == 429 or code >= 500)
         raise BotCheckError(f"Telegram {method} was rejected")
     return result.get("result")
 
 
+def _read_metadata(token, method, params=None):
+    """Retry only idempotent metadata reads after temporary failures."""
+    if method not in {"getMe", "getBusinessConnection", "getWebhookInfo"}:
+        raise BotCheckError("Unsupported metadata read")
+    for attempt in range(3):
+        try:
+            return _request(token, method, params) if params is not None else _request(token, method)
+        except TelegramRequestError as error:
+            if not error.retryable or attempt == 2:
+                raise
+            time.sleep(attempt + 1)
+
+
 def _bot_metadata(token: str):
-    bot = _request(token, "getMe")
+    bot = _read_metadata(token, "getMe")
     if (not isinstance(bot, dict) or bot.get("is_bot") is not True
             or not isinstance(bot.get("username"), str)
             or not re.fullmatch(r"[A-Za-z0-9_]+", bot["username"])):
@@ -147,7 +161,7 @@ def check_connection(token: str) -> ConnectionStatus:
 
 
 def _connection_identity(token, connection_id, *, expected_owner=None, incoming_sender=None):
-    connection = _request(token, "getBusinessConnection", {"business_connection_id": connection_id})
+    connection = _read_metadata(token, "getBusinessConnection", {"business_connection_id": connection_id})
     if (not isinstance(connection, dict) or connection.get("id") != connection_id
             or not isinstance(connection.get("user"), dict) or type(connection["user"].get("id")) is not int
             or type(connection.get("is_enabled")) is not bool):

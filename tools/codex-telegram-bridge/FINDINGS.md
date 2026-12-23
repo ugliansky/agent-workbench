@@ -186,3 +186,24 @@ unconfirmed prior turns, local reset, time limits, and status and new-dialogue
 controls during a running turn. The operator confirmed successful live
 verification of the session lifecycle in Telegram on 2026-12-23.
 See the [App Server API](https://developers.openai.com/codex/app-server/).
+
+
+## Message delivery reliability
+
+The automated suite verifies that the active session inbox retains multiple
+new prompts, filters replayed updates, advances the polling offset, keeps
+earlier queued prompts after a later status command advances the saved message
+watermark, and rejects overflow. A complete conversation using the fake Codex
+App Server interrupts a held turn with `/stop`, discards the queued prompts,
+and processes a subsequent request. Long final model items reach the Telegram
+layer beyond the previous 4000-character rendering limit. Formatting tests
+cover split Unicode text and code spans, rebasing each part's UTF-16 entities
+without losing visible text, and stopping delivery when a chunk fails.
+Metadata-read tests simulate a recoverable network failure, while session
+tests verify completion, expiry, explicit quit and error notifications. These
+tests use a synthetic Telegram transport. The operator confirmed that the
+updated bridge works in the live Telegram chat on 2026-12-23. Detailed outage
+recovery verification was performed with synthetic Telegram responses.
+
+The local suite passes 105 tests. Codex App Server configuration, sandbox
+profiles, and approval handling are retained.

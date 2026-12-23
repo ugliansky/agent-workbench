@@ -1,6 +1,7 @@
 """Convert Markdown responses into Telegram's text and MessageEntity format."""
 
 import re
+from bisect import bisect_right
 from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
@@ -26,10 +27,12 @@ def _web_link(url):
     return None
 
 
-def telegram_text(markdown: str) -> tuple[str, list[dict]]:
+def _render_markdown(markdown: str) -> tuple[str, list[dict]]:
     """Return visible text and non-crossing UTF-16 formatting ranges."""
     parts = []
     entities = []
+    entity_keys = set()
+    trailing_newlines = 0
     offset = 0
     lists = []
     heading = False
@@ -38,7 +41,7 @@ def telegram_text(markdown: str) -> tuple[str, list[dict]]:
     table_cell = 0
 
     def append(value, marks=()):
-        nonlocal offset
+        nonlocal offset, trailing_newlines
         if not value:
             return
         length = _units(value)
@@ -53,16 +56,18 @@ def telegram_text(markdown: str) -> tuple[str, list[dict]]:
                 size = _units(trimmed.rstrip())
             if size > 0:
                 entity = {**mark, "offset": start, "length": size}
-                if entity not in entities:
+                key = tuple(sorted(entity.items()))
+                if key not in entity_keys:
+                    entity_keys.add(key)
                     entities.append(entity)
         parts.append(value)
+        trailing = len(value) - len(value.rstrip("\n"))
+        trailing_newlines = trailing_newlines + trailing if trailing == len(value) else trailing
         offset += length
 
     def newline(count=1):
         if parts:
-            text = "".join(parts)
-            trailing = len(text) - len(text.rstrip("\n"))
-            append("\n" * max(0, count - trailing))
+            append("\n" * max(0, count - trailing_newlines))
 
     for token in _MARKDOWN.parse(markdown):
         kind = token.type
@@ -140,7 +145,37 @@ def telegram_text(markdown: str) -> tuple[str, list[dict]]:
             newline(2)
 
     text = "".join(parts).rstrip("\n")
-    if not text.strip() or _units(text) > 4096:
+    if not text.strip():
         return markdown, []
     entities.sort(key=lambda entity: (entity["offset"], -entity["length"]))
+    return text, entities
+
+
+def telegram_text(markdown: str) -> tuple[str, list[dict]]:
+    text, entities = _render_markdown(markdown)
     return text, entities[:100]
+
+
+def telegram_messages(markdown: str):
+    """Split rendered text at character boundaries and rebase formatting ranges."""
+    text, entities = _render_markdown(markdown)
+    offsets = [0]
+    for char in text:
+        offsets.append(offsets[-1] + _units(char))
+    start = 0
+    while start < len(text):
+        end = bisect_right(offsets, offsets[start] + 4096) - 1
+        if end < len(text):
+            # Prefer a nearby line break without generating very short messages.
+            boundary = text.rfind("\n", start + (end - start) // 2, end)
+            if boundary >= 0:
+                end = boundary + 1
+        left, right = offsets[start], offsets[end]
+        ranges = []
+        for entity in entities:
+            first = max(left, entity["offset"])
+            last = min(right, entity["offset"] + entity["length"])
+            if first < last:
+                ranges.append({**entity, "offset": first - left, "length": last - first})
+        yield text[start:end], ranges[:100]
+        start = end
