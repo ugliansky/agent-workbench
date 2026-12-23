@@ -105,6 +105,8 @@ for line in sys.stdin:
         elif chat_only:
             assert "mcp_servers.fixture.enabled=false" in options
             expected["environments"] = []
+        if chat_only:
+            expected.update(approvalPolicy="on-request", approvalsReviewer="user")
         if method == "thread/resume":
             expected.update(threadId=thread_id, excludeTurns=True)
         assert params == expected

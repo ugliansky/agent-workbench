@@ -15,7 +15,7 @@ from bridge import ApprovalNotice, Bridge, Message, MockAdapter, render
 from chat_automation import ChatAutomationMock, ChatScope, DirectBusinessMessage
 from state import SessionStore, StateError
 from check_telegram_bot import ConnectionStatus
-from reviewed_telegram import OperatorStopped, reviewed_session, run_reviewed_prompt, run_session_prompt, run_monitored_prompt
+from reviewed_telegram import NewConversationRequested, OperatorStopped, reviewed_session, run_reviewed_prompt, run_session_prompt, run_monitored_prompt
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -69,6 +69,18 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ProtocolError):
                 async with reviewed_session(self.workspace, workspace_agent=True):
                     self.fail("The broader permission profile unexpectedly opened")
+
+    async def test_workspace_resume_rechecks_scope_and_permissions(self):
+        async with reviewed_session(self.workspace, workspace_agent=True, persistent=True) as bridge:
+            thread_id = bridge.thread_id
+            await run_session_prompt(bridge, "First question.", "1")
+        async with reviewed_session(self.workspace, workspace_agent=True, persistent=True, resume_id=thread_id) as bridge:
+            self.assertEqual(bridge.thread_id, thread_id)
+            self.assertEqual(await run_session_prompt(bridge, "Follow-up.", "2"), "Reply 1: Follow-up.")
+        with patch.dict(os.environ, {"FAKE_EXTRA_WRITABLE_ROOT": "1"}):
+            with self.assertRaises(ProtocolError):
+                async with reviewed_session(self.workspace, workspace_agent=True, persistent=True, resume_id=thread_id):
+                    self.fail("Resume unexpectedly allowed broader permissions")
 
     async def test_workspace_network_requires_verified_proxy_and_exact_host_scope(self):
         async with reviewed_session(self.workspace, workspace_agent=True, network_hosts=("github.com",)) as bridge:
@@ -382,6 +394,31 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.args, ("synthetic-token", "sendChatAction", {
                 "business_connection_id": "test-connection", "chat_id": 22, "action": "typing",
             }))
+
+    async def test_active_status_and_new_interrupt_the_old_dialogue(self):
+        anchor = DirectBusinessMessage("test-connection", 22, 22, 1, 7, "synthetic request")
+
+        def control(text, message_id, update_id):
+            return {"update_id": update_id, "business_message": {"business_connection_id": "test-connection",
+                    "message_id": message_id, "date": 1, "from": {"id": 22, "is_bot": False},
+                    "chat": {"id": 22, "type": "private"}, "text": text}}
+
+        status_updates = []
+
+        async def report_status(message, bridge):
+            status_updates.append((message.message_id, bridge.state))
+
+        async with reviewed_session(self.workspace, workspace_agent=True) as bridge:
+            with (patch("reviewed_telegram._poll", side_effect=[
+                    [control("/status", 2, 8)], [control("/status", 2, 8)], [control("/new", 3, 9)]]),
+                  patch("reviewed_telegram._STOP_POLL_SECONDS", 0.01)):
+                with self.assertRaises(NewConversationRequested) as raised:
+                    await run_monitored_prompt("synthetic-token", bridge, anchor, "hold", time.monotonic() + 5, anchor,
+                                               on_status=report_status)
+            self.assertEqual(raised.exception.request.message_id, 3)
+            self.assertEqual(bridge.state, "idle")
+        self.assertEqual(len(status_updates), 1)
+        self.assertEqual(status_updates[0][0], 2)
 
     async def test_resume_selected_workspace(self):
         bridge, _ = await self.open_bridge("test-thread")

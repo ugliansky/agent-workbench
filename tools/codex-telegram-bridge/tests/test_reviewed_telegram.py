@@ -1,14 +1,16 @@
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from check_telegram_bot import BotCheckError, TelegramRequestError, ConnectionStatus
 from bridge import ApprovalNotice
 from binding import BindingStore, ChatBinding
-from reviewed_telegram import OperatorStopped, find_request, find_bound_command, run_reviewed_exchange, run_reviewed_conversation, _DIALOG_TEST_HELP, _poll, _restore_filter, _run_dialog_test, _send_approval_notice, _send_typing, _verify_current
+from reviewed_telegram import OperatorStopped, SessionExpired, find_request, find_bound_command, run_reviewed_exchange, run_reviewed_conversation, _DIALOG_TEST_HELP, _check_deadline, _poll, _prepare_review, _restore_filter, _run_dialog_test, _send_approval_notice, _send_typing, _verify_current
 
 
 MARKER = "CODEX REQUEST test-marker"
@@ -26,6 +28,110 @@ def update(text=MARKER + " Explain a pine tree.", **changes):
 
 
 class ReviewedTelegramTests(unittest.TestCase):
+    def test_workspace_session_duration_is_configurable_and_expires(self):
+        with (patch("reviewed_telegram._request", return_value={"url": ""}),
+              patch("builtins.input", return_value="CONSENT"), patch("builtins.print"),
+              patch("reviewed_telegram.time.monotonic", return_value=100)):
+            custom_deadline = _prepare_review(TOKEN, Path("/tmp/workspace"), 20, identity=(123, "bot", True),
+                                               workspace_agent=True, persistent=True, minutes=45)
+            default_deadline = _prepare_review(TOKEN, Path("/tmp/workspace"), 20, identity=(123, "bot", True), workspace_agent=True)
+            self.assertEqual(custom_deadline, 100 + 45 * 60)
+            self.assertEqual(default_deadline, 100 + 60 * 60)
+        with patch("reviewed_telegram.time.monotonic", return_value=custom_deadline):
+            with self.assertRaises(SessionExpired):
+                _check_deadline(custom_deadline)
+
+    def test_resumable_conversation_survives_restart_and_new_resets_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            state, keys = root / "state", root / "keys"
+            status = ConnectionStatus(True, True, ())
+            opened = []
+            with BindingStore(state, keys) as store:
+                store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+
+            def launch(messages, *, read_only=False, new_session=False, expected_error=None):
+                sent = []
+                received = 0
+
+                def poll(*_args, **_kwargs):
+                    nonlocal received
+                    if received == len(sent) and received < len(messages):
+                        received += 1
+                        return [messages[received - 1]]
+                    return []
+
+                def post(_token, _method, payload):
+                    sent.append(payload["text"])
+                    return {**payload, "chat": {"id": 22}, "message_id": 100 + len(sent)}
+
+                @asynccontextmanager
+                async def open_session(_workspace, **options):
+                    self.assertTrue(options["persistent"])
+                    thread_id = options["resume_id"] or f"synthetic-thread-{len(opened) + 1}"
+                    opened.append((options["resume_id"], thread_id))
+                    yield SimpleNamespace(thread_id=thread_id, state="idle", has_pending_file_review=False,
+                                          adapter=SimpleNamespace(messages=[]))
+
+                async def model(_token, bridge, _request, prompt, *_args, **_kwargs):
+                    pending = store.load().conversation
+                    self.assertTrue(pending.pending)
+                    self.assertEqual(pending.thread_id, bridge.thread_id)
+                    bridge.adapter.messages.append("Turn completed.")
+                    return "Reply to " + prompt
+
+                with BindingStore(state, keys) as store:
+                    watermark = store.load().last_message_id
+                    with (patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+                          patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+                          patch("reviewed_telegram._discard_pending_updates", return_value=(watermark, watermark)),
+                          patch("reviewed_telegram._poll", side_effect=poll),
+                          patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+                          patch("reviewed_telegram._connection_status", return_value=status),
+                          patch("reviewed_telegram._post", side_effect=post),
+                          patch("reviewed_telegram.reviewed_session", side_effect=open_session),
+                          patch("reviewed_telegram.run_monitored_prompt", side_effect=model),
+                          patch("builtins.input", side_effect=["CONSENT"]) as inputs, patch("builtins.print")):
+                        task = run_reviewed_conversation(TOKEN, workspace, 1, binding_store=store,
+                                                         workspace_agent=True, workspace_read_only=read_only,
+                                                         resume=True, new_session=new_session, minutes=30)
+                        if expected_error is not None:
+                            with self.assertRaisesRegex(BotCheckError, expected_error):
+                                asyncio.run(task)
+                        else:
+                            asyncio.run(task)
+                            self.assertFalse(store.load().conversation.pending)
+                        self.assertEqual(inputs.call_count, 1)
+                    return store.load().conversation, sent
+
+            first, replies = launch([update("First question", message_id=8) | {"update_id": 8}])
+            self.assertEqual(replies, ["Reply to First question"])
+            second, replies = launch([update("/status", message_id=9) | {"update_id": 9},
+                                      update("Second question", message_id=10) | {"update_id": 10}])
+            self.assertEqual(first.thread_id, second.thread_id)
+            self.assertIn("жду запроса", replies[0])
+            self.assertIn("0/1", replies[0])
+            self.assertEqual(replies[1], "Reply to Second question")
+            third, replies = launch([update("/new", message_id=11) | {"update_id": 11},
+                                     update("Fresh question", message_id=12) | {"update_id": 12}])
+            self.assertNotEqual(third.thread_id, second.thread_id)
+            self.assertEqual(replies, ["Codex: начат новый диалог.", "Reply to Fresh question"])
+            self.assertEqual(opened[1][0], first.thread_id)
+            self.assertIsNone(opened[-1][0])
+
+            opened_count = len(opened)
+            launch([], read_only=True, expected_error="different workspace or permissions")
+            self.assertEqual(len(opened), opened_count)
+            with BindingStore(state, keys) as store:
+                binding = store.load()
+                store.save(replace(binding, conversation=replace(binding.conversation, pending=True)))
+            launch([], expected_error="no confirmed terminal event")
+            self.assertEqual(len(opened), opened_count)
+            fresh, _ = launch([update("After interruption", message_id=13) | {"update_id": 13}], new_session=True)
+            self.assertNotEqual(fresh.thread_id, third.thread_id)
+
     def test_typing_failure_is_optional_and_changed_connection_is_rejected(self):
         request = find_request([update()], MARKER)
         with (patch("reviewed_telegram._connection_status", return_value=ConnectionStatus(True, True, ())),

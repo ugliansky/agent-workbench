@@ -158,7 +158,7 @@ The optional `--dialog-test` mode exercises automatic reception and reply delive
 
 ## Free-text dialogue
 
-`--chat` accepts ordinary free-text prompts using the same paired private chat, startup consent, expiry and reply limit as the dialogue test. The mode uses an empty workspace and an ephemeral App Server thread with `environments: []`, a read-only sandbox and the inherited `on-request` approval policy with user review. Its child-process configuration disables connected apps, plugins, browser and computer tools, shell tools, web search, hooks, and memory use and generation. An initial configuration-only App Server connection discovers inherited MCP server names. The model session starts with those servers disabled and verifies the effective settings and absence of MCP tools and resources. No global user configuration is edited.
+`--chat` accepts ordinary free-text prompts using the same paired private chat, startup consent, expiry and reply limit as the dialogue test. The mode uses an empty workspace and an ephemeral App Server thread with `environments: []`, a read-only sandbox and explicit `on-request` approval policy with user review. Its child-process configuration disables connected apps, plugins, browser and computer tools, shell tools, web search, hooks, and memory use and generation. An initial configuration-only App Server connection discovers inherited MCP server names. The model session starts with those servers disabled and verifies the effective settings and absence of MCP tools and resources. No global user configuration is edited.
 
 The model receives the actual incoming prompt and its existing conversation context. The same scope, freshness, connection, stop and deadline checks apply before dispatch and reply delivery. The operator confirmed five live replies at the configured turn limit. The terminal now reports normal completion separately from filter restoration, and transient Telegram polling failures are retried without retrying message delivery.
 
@@ -181,3 +181,27 @@ Command and permission denial notices include the bounded command, reason, netwo
 `--network-host HOST` opts into Codex's native network proxy for a locally selected public development host. Repeated flags specify exact destinations from the supported host list. Profile checks confirm that the proxy is on and the domain rules match the selection. Private-network binding, upstream proxy chaining, SOCKS and unrestricted Unix-socket or proxy listening options are disabled. Requests to expand those permissions are denied. A real App Server successfully cloned a public GitHub fixture and rejected an unlisted test destination.
 
 While a monitored turn is in progress, the client uses the Bot API `sendChatAction` typing action scoped to the paired business connection and chat. It refreshes the action at most every 3.5 seconds after an initial delay. It suspends refreshes during a pending file review and stops at completion or interruption. A final message clears the indicator, and otherwise it expires within Telegram's normal lifetime. The status is optional and its API failure does not block the turn. See the [Bot API reference](https://core.telegram.org/bots/api#sendchataction).
+
+## Resumable workspace conversations
+
+`--agent --resume` explicitly opts into Codex's normal persistent history. The
+encrypted chat binding records the thread identifier, resolved workspace,
+read-only flag, allowed network hosts and pending-turn flag. Existing binding
+files without conversation metadata remain readable. At each startup the
+operator consents to the selected workspace and retained model context, and
+the client verifies the same paired chat. Only its own saved thread identifier
+can be resumed, and the App Server must confirm the same runtime workspace,
+sandbox, user reviewer and local execution environment. A mismatched scope or
+an unconfirmed previous turn prevents resume until the operator explicitly
+starts a new conversation locally.
+
+The reply and duration limits for workspace sessions default to 20 replies and
+60 minutes and are configurable up to 50 replies and 120 minutes at launch.
+`/status` sends the current state to the paired Telegram chat without a model
+turn, including while a turn is active. `/new` replaces the selected thread in
+the current authorization, waiting for the terminal event of any interrupted
+turn before opening the new conversation. It preserves the authorization's
+deadline, reply count and message watermark. The previous Codex thread remains
+in its normal local history. A prompt is marked pending in the binding before
+model dispatch and cleared only after an observed terminal event. The bridge
+keeps no transcript or bot token in this record.

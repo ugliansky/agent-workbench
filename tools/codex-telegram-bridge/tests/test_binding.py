@@ -1,9 +1,11 @@
 import tempfile
+from dataclasses import asdict, replace
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from binding import BindingError, BindingStore, ChatBinding
+from binding import BindingError, BindingStore, ChatBinding, SavedConversation
 from reviewed_telegram import _discard_pending_updates, _verify_binding, find_bound_command, find_pair_message
 from check_telegram_bot import BotCheckError, ConnectionStatus
 
@@ -19,6 +21,28 @@ def message(text, message_id, update_id, *, chat_id=22):
 
 
 class BindingTests(unittest.TestCase):
+    def test_existing_binding_and_saved_conversation_are_compatible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            with BindingStore(root / "state", root / "keys") as store:
+                # The previous on-disk binding format had no conversation field.
+                old = asdict(SAVED)
+                del old["conversation"]
+                store.path.write_bytes(store._cipher.encrypt(json.dumps({"version": 1, **old}).encode()))
+                store.path.chmod(0o600)
+                self.assertEqual(store.load(), SAVED)
+                conversation = SavedConversation(str(workspace), False, ("github.com",), "synthetic-thread", True)
+                store.save(replace(SAVED, conversation=conversation).advance(8))
+                self.assertNotIn(b"synthetic-thread", store.path.read_bytes())
+            with BindingStore(root / "state", root / "keys") as store:
+                saved = store.load()
+                self.assertEqual(saved.conversation, conversation)
+                self.assertTrue(saved.conversation.pending)
+                self.assertTrue(saved.conversation.matches(workspace, False, ("github.com",)))
+                self.assertFalse(saved.conversation.matches(workspace, True, ("github.com",)))
+                self.assertFalse(saved.conversation.matches(workspace, False, ()))
+
     def test_encrypted_state_survives_restart_and_rejects_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

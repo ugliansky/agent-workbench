@@ -62,7 +62,7 @@ The first live interruption attempt failed with RPC code `-32600` and message `n
 | Approval status delivery, connection rights and content exclusion | Synthetic Telegram API results and fake stdio server | Passed |
 | Pending and cancelled file approval notifications | Actual CLI, temporary workspace, mocked Telegram transport | Passed |
 
-The eighty-nine automated tests run without invoking a real model or Telegram account. They cover bot metadata, encrypted pairing, reviewed and automatic dialogue, polling recovery, the native workspace and network profiles, scoped approval decisions, formatted replies, rejection reports and typing actions. The approval cases validate wire responses against a deterministic fake server using the installed CLI's generated schemas. Actual Codex approvals and network behavior were also verified in disposable workspaces using mocked Telegram transport.
+The ninety-four automated tests run without invoking a real model or Telegram account. They cover bot metadata, encrypted pairing and conversation state, reviewed and automatic dialogue, polling recovery, the native workspace and network profiles, scoped approval decisions, formatted replies, rejection reports, typing actions and lifecycle controls. The approval cases validate wire responses against a deterministic fake server using the installed CLI's generated schemas. Actual Codex approvals, network behavior and conversation resumption were also verified in disposable workspaces using mocked Telegram transport.
 
 A local operator ran the bot checker against the dedicated Telegram account. Telegram reported that Chat Automation was enabled, but the pending connection notification was absent even after reconnecting. The deliberate synthetic-message probe successfully identified the associated profile connection as active and confirmed reply permission. Additional rights were initially present. The operator adjusted the connection and the repeated live probe confirmed no additional rights. A separate local Codex test in a disposable workspace produced the expected fixed response for the round-trip check. The operator confirmed the complete live Telegram–Codex–Telegram test succeeded. No real Telegram conversation has been relayed to Codex by these checks.
 
@@ -166,3 +166,23 @@ text request. The text transport tests remain part of the current suite.
 - The `sendChatAction` typing indicator is refreshed during active turns and stops when the turn ends or waits for review. Tests verify refreshes, interruption, scope and optional API failure. Actual Codex with mocked Telegram emitted typing updates before both a formatted reply and a declined command request. See the [Bot API reference](https://core.telegram.org/bots/api#sendchataction).
 
 The operator subsequently confirmed the updated bridge worked in the dedicated Telegram chat on 2026-12-22, following the four interface improvements.
+
+## Conversation lifecycle
+
+The installed `thread/resume` schema supports the named permission profile and
+explicit runtime workspace roots. A real App Server reopened a persistent
+workspace thread after restart and recalled a synthetic phrase. The complete
+mocked-Telegram path then saved the thread in the encrypted binding, resumed it
+in a later process, returned `/status` without a model turn, and processed
+`/new` to create a fresh thread that did not remember the previous synthetic
+phrase. Both the exact workspace and permission scope are verified at resume.
+Another real restart verified the same persistent thread with the scoped
+GitHub network proxy selected.
+One live probe returned `auto_review` as the default reviewer for a new nested
+workspace. The scoped client now explicitly requests `on-request` and the user
+reviewer on start and resume and verifies the effective policy. The existing
+encrypted binding format remains readable. Tests cover scope mismatch,
+unconfirmed prior turns, local reset, time limits, and status and new-dialogue
+controls during a running turn. The operator confirmed successful live
+verification of the session lifecycle in Telegram on 2026-12-23.
+See the [App Server API](https://developers.openai.com/codex/app-server/).

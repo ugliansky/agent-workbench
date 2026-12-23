@@ -17,6 +17,8 @@ Outgoing answers use native Telegram formatting entities. Approval denials
 include command and reason details, and a typing indicator is refreshed during
 active turns. The optional network mode uses a native Codex proxy and explicitly
 selected public development hosts.
+The workspace agent can resume its own saved Codex conversation and supports
+`/status` and `/new` in the paired Telegram chat.
 
 ## Running the local prototype
 
@@ -234,6 +236,38 @@ minimal runtime remains readable. Other workspace roots and writes to protected
 project metadata (`.git`, `.agents`, `.codex`, `.aws`) are blocked. Startup
 validates the effective permission profile and approval policy. Command network
 access is disabled by default.
+
+### Conversation lifecycle
+
+For a longer workspace session with context that survives a bridge restart:
+
+```sh
+python3 -B reviewed_telegram.py "$workspace" --agent --resume --minutes 60 --turns 20
+```
+
+Use the same workspace and permission options when relaunching with `--resume`.
+The first launch starts a resumable Codex conversation, and later launches
+continue it after startup consent. Codex stores the conversation in its normal
+local history. The bridge stores only the thread identifier, selected workspace,
+permission scope and pending-turn state in the encrypted chat binding.
+The ordinary `--agent` mode without `--resume` retains temporary conversation
+behavior.
+
+The default workspace session limit is 20 completed replies and 60 minutes.
+Use `--turns` (1–50) and `--minutes` (1–120) to specify other limits. In Telegram:
+
+- `/status` reports the current agent state, reply count, time remaining and
+  whether the context is saved, including during an active turn.
+- `/new` starts a new conversation in the same workspace, interrupting a current
+  turn first and waiting for Codex to confirm it has stopped. The local session's
+  time and reply limits continue to apply.
+- `/stop` interrupts the current turn. `/quit` ends the locally authorized
+  session.
+
+If the saved workspace or permissions differ, or a previous turn has no
+confirmed terminal event, use the local `--resume --new-session` option to
+explicitly start over. Old pending Telegram updates are discarded at startup,
+and previously handled prompts are never automatically replayed.
 
 For new messages from the bound operator, the bridge forwards the visible
 `text` field without interpreting Telegram formatting, embedded link metadata,

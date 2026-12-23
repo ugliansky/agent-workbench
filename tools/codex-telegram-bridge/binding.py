@@ -14,6 +14,29 @@ class BindingError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class SavedConversation:
+    workspace: str
+    read_only: bool
+    network_hosts: tuple[str, ...]
+    thread_id: str | None = None
+    pending: bool = False
+
+    def __post_init__(self):
+        if (not isinstance(self.workspace, str) or not Path(self.workspace).is_absolute()
+                or type(self.read_only) is not bool or type(self.pending) is not bool
+                or not isinstance(self.network_hosts, tuple)
+                or any(not isinstance(host, str) or not host for host in self.network_hosts)
+                or tuple(sorted(set(self.network_hosts))) != self.network_hosts
+                or (self.thread_id is not None and (not isinstance(self.thread_id, str) or not 0 < len(self.thread_id) <= 256))
+                or (self.pending and self.thread_id is None)):
+            raise BindingError("Invalid saved Codex conversation")
+
+    def matches(self, workspace: Path, read_only: bool, network_hosts):
+        return (self.workspace, self.read_only, self.network_hosts) == (
+            str(workspace), read_only, tuple(sorted(set(network_hosts))))
+
+
+@dataclass(frozen=True)
 class ChatBinding:
     bot_id: int
     account_id: int
@@ -21,12 +44,14 @@ class ChatBinding:
     chat_id: int
     operator_id: int
     last_message_id: int
+    conversation: SavedConversation | None = None
 
     def __post_init__(self):
         if (not all(type(value) is int and value > 0 for value in (
                 self.bot_id, self.account_id, self.chat_id, self.operator_id, self.last_message_id))
                 or self.chat_id != self.operator_id or self.account_id == self.operator_id
-                or not isinstance(self.connection_id, str) or not 0 < len(self.connection_id) <= 512):
+                or not isinstance(self.connection_id, str) or not 0 < len(self.connection_id) <= 512
+                or (self.conversation is not None and not isinstance(self.conversation, SavedConversation))):
             raise BindingError("Invalid chat binding")
 
     def advance(self, message_id: int):
@@ -124,12 +149,18 @@ class BindingStore:
 
         try:
             try:
-                encrypted = _read_private(self.path, 8192)
+                encrypted = _read_private(self.path, 32768)
             except FileNotFoundError:
                 return None
             record = json.loads(self._cipher.decrypt(encrypted))
             if not isinstance(record, dict) or record.pop("version", None) != 1:
                 raise BindingError("Unsupported Telegram binding format")
+            if record.get("conversation") is not None:
+                conversation = record["conversation"]
+                if not isinstance(conversation, dict) or not isinstance(conversation.get("network_hosts"), list):
+                    raise BindingError("Invalid saved Codex conversation")
+                conversation["network_hosts"] = tuple(conversation["network_hosts"])
+                record["conversation"] = SavedConversation(**conversation)
             return ChatBinding(**record)
         except (OSError, InvalidToken, ValueError, TypeError):
             raise BindingError("Could not verify the saved Telegram binding") from None

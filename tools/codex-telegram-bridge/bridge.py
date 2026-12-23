@@ -103,8 +103,9 @@ class Bridge:
             if ephemeral:
                 params["ephemeral"] = True
             if self.server.restricted:
-                if not ephemeral or await self.server.enabled_chat_mcp_servers():
-                    raise ProtocolError("Telegram sessions require an ephemeral thread with MCP disabled")
+                if (not ephemeral and not self.server.workspace_agent) or await self.server.enabled_chat_mcp_servers():
+                    raise ProtocolError("Telegram sessions require verified execution scope and MCP disabled")
+                params.update(approvalPolicy="on-request", approvalsReviewer="user")
                 if self.server.workspace_agent:
                     del params["sandbox"]
                     params.update(permissions=WORKSPACE_PROFILE, runtimeWorkspaceRoots=[str(self.server.workspace)])
@@ -120,6 +121,8 @@ class Bridge:
             self._verify_thread(result["thread"], resume_id, {"idle"})
             if ephemeral and result["thread"].get("ephemeral") is not True:
                 raise ProtocolError("App Server did not confirm an ephemeral thread")
+            if self.server.workspace_agent and not ephemeral and result["thread"].get("ephemeral") is not False:
+                raise ProtocolError("App Server did not confirm a persistent workspace thread")
             sandbox = {"type": "readOnly", "networkAccess": bool(self.server.network_hosts)}
             if self.server.workspace_agent and not self.server.workspace_read_only:
                 sandbox = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": bool(self.server.network_hosts),

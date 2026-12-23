@@ -1,8 +1,9 @@
-"""Locally supervised Telegram text exchanges with an ephemeral Codex thread."""
+"""Locally supervised Telegram text exchanges with a scoped Codex thread."""
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 import getpass
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 import time
 
 from app_server import AppServer, ProtocolError, DEVELOPMENT_NETWORK_HOSTS
-from binding import BindingError, BindingStore, ChatBinding
+from binding import BindingError, BindingStore, ChatBinding, SavedConversation
 from bridge import ApprovalNotice, Bridge, Message, MockAdapter, render
 from telegram_format import telegram_text
 from chat_automation import DirectBusinessMessage, DirectMessageError, direct_business_message, require_direct_business_message
@@ -21,11 +22,10 @@ from check_telegram_bot import (BotCheckError, TelegramRequestError, _connection
 
 
 _UPDATE_TYPES = ["business_connection", "business_message", "edited_business_message", "deleted_business_messages"]
-_SESSION_SECONDS = 300
 _STOP_POLL_SECONDS = 1
 _TYPING_DELAY_SECONDS = 1.5
 _TYPING_INTERVAL_SECONDS = 3.5
-_CONTROL_COMMANDS = {"/stop", "/status", "/quit"}
+_CONTROL_COMMANDS = {"/stop", "/status", "/quit", "/new"}
 _UNSUPPORTED_MEDIA_REPLY = "Медиа пока не поддерживаются. Отправь текстовое сообщение."
 _DIALOG_TEST_CASES = {
     "привет": "Привет!",
@@ -55,11 +55,14 @@ class OperatorFinished(BotCheckError):
     pass
 
 
-class StatusRequested(BotCheckError):
-    def __init__(self, update_id, message_id=None):
-        super().__init__("Telegram operator requested session status.")
-        self.update_id = update_id
-        self.message_id = message_id
+class SessionExpired(BotCheckError):
+    pass
+
+
+class NewConversationRequested(BotCheckError):
+    def __init__(self, request: DirectBusinessMessage):
+        super().__init__("Telegram operator requested a new conversation.")
+        self.request = request
 
 
 class TurnInterrupted(BotCheckError):
@@ -265,7 +268,7 @@ def _pair_chat(token, store, bot_id, deadline, after):
 
 def _check_deadline(deadline):
     if time.monotonic() >= deadline:
-        raise BotCheckError("Local review expired; start a fresh session")
+        raise SessionExpired("Session time limit reached. Restart locally to continue.")
 
 
 def _verify_updates(updates, request: DirectBusinessMessage, *, anchor=None):
@@ -309,7 +312,9 @@ def _verify_current(token, request: DirectBusinessMessage, deadline, *, anchor=N
 
 @asynccontextmanager
 async def reviewed_session(workspace: Path, *, review_file_changes=False, chat_only=False, workspace_agent=False,
-                           workspace_read_only=False, network_hosts=()):
+                           workspace_read_only=False, network_hosts=(), persistent=False, resume_id=None):
+    if (persistent or resume_id is not None) and not workspace_agent:
+        raise ProtocolError("Only the scoped workspace agent can resume a saved conversation")
     local_review = (lambda text: print(text, file=sys.stderr, flush=True)) if review_file_changes else None
     disabled_mcp_servers = ()
     if chat_only or workspace_agent:
@@ -323,7 +328,7 @@ async def reviewed_session(workspace: Path, *, review_file_changes=False, chat_o
         adapter = MockAdapter()
         bridge = Bridge(server, adapter, chat_id="local-reviewed-request", operator_id="operator",
                         local_review=local_review, remote_review=workspace_agent)
-        await bridge.open(ephemeral=True)
+        await bridge.open(resume_id, ephemeral=not persistent)
         try:
             yield bridge
         finally:
@@ -397,6 +402,21 @@ def _send_typing(token, request, deadline):
         return False
 
 
+def _send_session_status(token, request, bridge, deadline, completed, turns, persistent, binding):
+    _check_deadline(deadline)
+    owner = {"expected_owner": binding.account_id} if binding is not None else {}
+    status = _connection_status(token, request.connection_id, incoming_sender=request.operator_id, **owner)
+    if not status.active or not status.can_reply or status.extra_rights:
+        raise BotCheckError("Connection permissions changed before status reply")
+    state = "жду согласования" if bridge.has_pending_file_review else {
+        "idle": "жду запроса", "starting": "начинаю ход", "running": "работаю", "stopping": "останавливаюсь",
+    }.get(bridge.state, bridge.state)
+    remaining = max(0, int((deadline - time.monotonic() + 59) // 60))
+    text = (f"Codex: {state}.\nОтветов за эту сессию: {completed}/{turns}.\n"
+            f"Осталось минут: {remaining}.\nКонтекст: {'сохраняется в Codex' if persistent else 'временный диалог'}.")
+    _deliver_text(token, request, text)
+
+
 async def _poll_local_file_review(bridge):
     if not bridge.has_pending_file_review or not sys.stdin.isatty():
         return
@@ -412,7 +432,7 @@ async def _poll_local_file_review(bridge):
 
 
 async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMessage, prompt: str, deadline, anchor,
-                               *, remote_review=False, binding=None):
+                               *, remote_review=False, binding=None, on_status=None):
     """Monitor scoped stop controls and decisions for the active turn."""
     turn = asyncio.create_task(run_session_prompt(bridge, prompt, str(request.message_id)))
     poll_task = None
@@ -420,6 +440,7 @@ async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMes
     published_review = None
     next_typing = time.monotonic() + _TYPING_DELAY_SECONDS
     typing_available = True
+    last_status_id = request.message_id
 
     async def send_notices(notices):
         nonlocal published_review
@@ -465,7 +486,8 @@ async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMes
             _verify_updates(updates, request, anchor=anchor)
             quit_message = find_bound_command(updates, anchor, request.update_id, "/quit")
             stop = find_bound_command(updates, anchor, request.update_id, "/stop")
-            control = quit_message or stop
+            new = find_bound_command(updates, anchor, request.update_id, "/new")
+            control = quit_message or new or stop
             if control is not None:
                 if not turn.done():
                     await bridge.receive(Message("local-reviewed-request", "operator", str(control.message_id), "/stop", direct=True))
@@ -479,7 +501,14 @@ async def run_monitored_prompt(token, bridge: Bridge, request: DirectBusinessMes
                 await send_notices(notices + bridge.drain_approval_notices())
                 if quit_message is not None:
                     raise OperatorFinished("Telegram operator closed the session.")
+                if new is not None:
+                    raise NewConversationRequested(new)
                 raise OperatorStopped(stop.update_id, stop.message_id)
+            if on_status is not None:
+                status = find_bound_command(updates, anchor, request.update_id, "/status", after_message_id=last_status_id)
+                if status is not None:
+                    await on_status(status, bridge)
+                    last_status_id = status.message_id
             if published_review is not None and bridge.pending_remote_review is not None:
                 code, notice_id = published_review
                 if bridge.pending_remote_review[0] == code:
@@ -524,7 +553,7 @@ def _send_reviewed_answer(token, request: DirectBusinessMessage, answer: str, de
 
 
 def _prepare_review(token: str, workspace: Path, turns: int, *, identity=None, dialog_test=False, chat_only=False,
-                    workspace_agent=False, workspace_read_only=False, network_hosts=()):
+                    workspace_agent=False, workspace_read_only=False, network_hosts=(), minutes=None, persistent=False):
     username, supported = identity[1:] if identity is not None else check_bot(token)
     if not supported:
         raise BotCheckError("Chat Automation is disabled for this bot")
@@ -553,9 +582,13 @@ def _prepare_review(token: str, workspace: Path, turns: int, *, identity=None, d
               "Use non-sensitive test data. The bridge keeps no saved chat history; the model provider's data policies apply.")
     if identity is not None:
         print("The local chat binding is saved between runs. Old pending bot updates are acknowledged and ignored before the session is ready.")
+    duration = minutes if minutes is not None else (60 if workspace_agent else min(turns * 5, 15))
+    print(f"Session duration limit: {duration} minutes.")
+    if persistent:
+        print("Codex will retain this conversation in its normal local history so it can be resumed with the same workspace and permissions.")
     if input("Confirm both account owners consent to this specific private chat and processing by Codex (type CONSENT): ") != "CONSENT":
         raise BotCheckError("Local consent not confirmed")
-    return time.monotonic() + min(turns * _SESSION_SECONDS, 900)
+    return time.monotonic() + duration * 60
 
 
 def _restore_filter(token):
@@ -576,7 +609,7 @@ def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=
         print("From your main account, send this prefix followed by a space and your prompt to the agent's private chat:")
         print(marker, flush=True)
     else:
-        print("Send your question as a new message in the same private chat. /stop interrupts a turn, /quit ends the session.", flush=True)
+        print("Send your question in the same private chat. /status shows progress, /new starts a dialogue, /stop interrupts, /quit ends.", flush=True)
     if not automatic and input("Press Enter after sending the request, or type END to finish: ") == "END":
         return None
     request = None
@@ -605,12 +638,13 @@ def _receive_reviewed_request(token, deadline, *, anchor=None, after=0, binding=
             if stop is not None:
                 raise OperatorStopped(stop.update_id, stop.message_id)
             status = find_bound_command(updates, scope, after, "/status", after_message_id=after_message_id)
-            if status is not None:
-                raise StatusRequested(status.update_id, status.message_id)
-            request = find_bound_command(updates, scope, after, "/prompt", after_message_id=after_message_id)
-            media = find_bound_command(updates, scope, after, None, after_message_id=after_message_id)
-            if media is not None and (request is None or media.update_id < request.update_id):
-                request = media
+            new = find_bound_command(updates, scope, after, "/new", after_message_id=after_message_id)
+            request = new
+            if request is None:
+                prompt = find_bound_command(updates, scope, after, "/prompt", after_message_id=after_message_id)
+                media = find_bound_command(updates, scope, after, None, after_message_id=after_message_id)
+                request = min((item for item in (status, prompt, media) if item is not None),
+                              key=lambda item: item.update_id, default=None)
         else:
             request = find_request(updates, marker)
         if request is not None:
@@ -677,7 +711,7 @@ def run_reviewed_exchange(token: str, workspace: Path):
 
 async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, binding_store=None, re_pair=False,
                                     review_file_changes=False, dialog_test=False, chat_only=False, workspace_agent=False,
-                                    workspace_read_only=False, network_hosts=()):
+                                    workspace_read_only=False, network_hosts=(), minutes=None, resume=False, new_session=False):
     automatic = dialog_test or chat_only or workspace_agent
     if automatic and (binding_store is None or review_file_changes):
         raise BotCheckError("Automatic chat requires a paired private chat")
@@ -687,9 +721,14 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
         raise BotCheckError("Select a specific project or disposable workspace")
     if network_hosts and (not workspace_agent or any(host not in DEVELOPMENT_NETWORK_HOSTS for host in network_hosts)):
         raise BotCheckError("Select supported development hosts in agent mode")
+    if not 1 <= turns <= 50 or (minutes is not None and not 1 <= minutes <= 120):
+        raise BotCheckError("Select 1–50 replies and a session duration of 1–120 minutes")
+    if (resume and (not workspace_agent or binding_store is None)) or (new_session and not resume):
+        raise BotCheckError("Resuming or replacing a saved conversation requires --agent --resume")
     identity = check_bot_identity(token) if binding_store is not None else None
     deadline = _prepare_review(token, workspace, turns, identity=identity, dialog_test=dialog_test, chat_only=chat_only,
-                               workspace_agent=workspace_agent, workspace_read_only=workspace_read_only, network_hosts=network_hosts)
+                               workspace_agent=workspace_agent, workspace_read_only=workspace_read_only, network_hosts=network_hosts,
+                               minutes=minutes, persistent=resume)
     anchor = None
     seen = set()
     last_update_id = 0
@@ -709,17 +748,65 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                     binding = binding.advance(old_message_id)
                     binding_store.save(binding)
                 print("Saved private chat binding verified.")
-        if workspace_agent:
-            session = reviewed_session(workspace, workspace_agent=True, workspace_read_only=workspace_read_only,
-                                       network_hosts=network_hosts)
-        elif chat_only:
-            session = reviewed_session(workspace, chat_only=True)
-        elif review_file_changes:
-            session = reviewed_session(workspace, review_file_changes=True)
-        else:
-            session = reviewed_session(workspace)
-        async with session as bridge:
+        saved = None
+        if resume:
+            saved = binding.conversation
+            if new_session or saved is None:
+                saved = SavedConversation(str(workspace), workspace_read_only, tuple(sorted(set(network_hosts))))
+            elif not saved.matches(workspace, workspace_read_only, network_hosts):
+                raise BotCheckError("Saved conversation uses a different workspace or permissions. Start a new one with --resume --new-session.")
+            elif saved.pending:
+                raise BotCheckError("The previous turn has no confirmed terminal event. Start a new conversation with --resume --new-session.")
+
+        def open_session(resume_id=None):
+            if workspace_agent:
+                persistence = {"persistent": True, "resume_id": resume_id} if resume else {}
+                return reviewed_session(workspace, workspace_agent=True, workspace_read_only=workspace_read_only,
+                                        network_hosts=network_hosts, **persistence)
+            if chat_only:
+                return reviewed_session(workspace, chat_only=True)
+            if review_file_changes:
+                return reviewed_session(workspace, review_file_changes=True)
+            return reviewed_session(workspace)
+
+        def record_message(request):
+            nonlocal anchor, binding, last_update_id
+            if request.message_id in seen or request.update_id <= last_update_id:
+                raise BotCheckError("Message was already processed in this session")
+            if anchor is None:
+                anchor = request
+            seen.add(request.message_id)
+            last_update_id = request.update_id
+            if binding is not None:
+                binding = binding.advance(request.message_id)
+                binding_store.save(binding)
+
+        def save_conversation(conversation):
+            nonlocal binding
+            if resume:
+                binding = replace(binding, conversation=conversation)
+                binding_store.save(binding)
+
+        async with AsyncExitStack() as stack:
+            bridge = await stack.enter_async_context(open_session(saved.thread_id if saved else None))
+            if saved is not None:
+                save_conversation(saved)
+                print("Saved Codex conversation resumed." if saved.thread_id else "New resumable Codex conversation ready.")
             completed = 0
+
+            async def active_status(request, active_bridge):
+                record_message(request)
+                await asyncio.to_thread(_send_session_status, token, request, active_bridge, deadline, completed, turns, resume, binding)
+
+            async def start_new(request):
+                nonlocal bridge
+                await stack.aclose()
+                bridge = await stack.enter_async_context(open_session())
+                if resume:
+                    save_conversation(SavedConversation(str(workspace), workspace_read_only, tuple(sorted(set(network_hosts)))))
+                _verify_current(token, request, deadline, anchor=anchor, binding=binding)
+                _deliver_text(token, request, "Codex: начат новый диалог.")
+
             while completed < turns:
                 try:
                     incoming = _receive_reviewed_request(token, deadline, anchor=anchor, after=last_update_id,
@@ -727,15 +814,13 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                     if incoming is None:
                         return
                     request, prompt = incoming
-                    if request.message_id in seen or request.update_id <= last_update_id:
-                        raise BotCheckError("Message was already processed in this session")
-                    if anchor is None:
-                        anchor = request
-                    seen.add(request.message_id)
-                    last_update_id = request.update_id
-                    if binding is not None:
-                        binding = binding.advance(request.message_id)
-                        binding_store.save(binding)
+                    record_message(request)
+                    if request.text is not None and request.text.strip() == "/status":
+                        _send_session_status(token, request, bridge, deadline, completed, turns, resume, binding)
+                        continue
+                    if request.text is not None and request.text.strip() == "/new":
+                        await start_new(request)
+                        continue
                     if prompt is None:
                         _verify_current(token, request, deadline, anchor=anchor, binding=binding)
                         _deliver_text(token, request, _UNSUPPORTED_MEDIA_REPLY)
@@ -744,7 +829,16 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                         await _run_dialog_test(token, bridge, request, prompt, deadline, anchor=anchor, binding=binding)
                     elif chat_only or workspace_agent:
                         review = {"remote_review": True, "binding": binding} if workspace_agent else {}
-                        answer = await run_monitored_prompt(token, bridge, request, prompt, deadline, anchor, **review)
+                        if resume:
+                            bridge.adapter.messages.clear()
+                            save_conversation(replace(binding.conversation, thread_id=bridge.thread_id, pending=True))
+                        try:
+                            answer = await run_monitored_prompt(token, bridge, request, prompt, deadline, anchor,
+                                                               on_status=active_status, **review)
+                        finally:
+                            if resume and any(message in bridge.adapter.messages for message in (
+                                    "Turn completed.", "Turn interrupted.", "Turn failed.")):
+                                save_conversation(replace(binding.conversation, pending=False))
                         if render(answer, limit=4096) != answer:
                             raise BotCheckError("Answer contains unsupported control characters")
                         _verify_current(token, request, deadline, anchor=anchor, binding=binding)
@@ -755,6 +849,9 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                         answer = await run_monitored_prompt(token, bridge, request, prompt, deadline, anchor)
                         _confirm_answer(token, request, answer, deadline, anchor=anchor, binding=binding)
                     completed += 1
+                except NewConversationRequested as new:
+                    record_message(new.request)
+                    await start_new(new.request)
                 except OperatorStopped as stopped:
                     last_update_id = max(last_update_id, stopped.update_id)
                     if binding is not None and stopped.message_id is not None and stopped.message_id > binding.last_message_id:
@@ -763,12 +860,6 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
                     if bridge.state != "idle":
                         raise BotCheckError("Codex did not return to idle after stop")
                     print("Current turn stopped. Conversation remains open.")
-                except StatusRequested as status:
-                    last_update_id = max(last_update_id, status.update_id)
-                    if binding is not None and status.message_id is not None and status.message_id > binding.last_message_id:
-                        binding = binding.advance(status.message_id)
-                        binding_store.save(binding)
-                    print(f"Session: {bridge.state}.")
             print(f"Session completed after {completed} {'reply' if completed == 1 else 'replies'}.", flush=True)
     finally:
         _restore_filter(token)
@@ -777,8 +868,10 @@ async def run_reviewed_conversation(token: str, workspace: Path, turns: int, *, 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path, help="Explicitly selected local workspace")
-    parser.add_argument("--turns", type=int, choices=range(1, 6), default=1,
-                        help="Number of completed reviewed replies in one ephemeral thread")
+    parser.add_argument("--turns", type=int, choices=range(1, 51), metavar="N",
+                        help="Maximum completed replies (1–50, default 20 for --agent, otherwise 1)")
+    parser.add_argument("--minutes", type=int, choices=range(1, 121), metavar="MINUTES",
+                        help="Session duration limit (1–120 minutes, default 60 for --agent)")
     parser.add_argument("--pair", action="store_true", help="Explicitly replace the saved chat binding")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review-file-changes", action="store_true", help="Enable one-time local workspace file review")
@@ -786,6 +879,8 @@ def main():
     mode.add_argument("--chat", action="store_true", help="Automatic Codex text dialogue without local execution or connected tools")
     mode.add_argument("--agent", action="store_true", help="Run Codex in a workspace-write sandbox")
     parser.add_argument("--read-only", action="store_true", help="Use the read-only sandbox with Telegram file approvals in agent mode")
+    parser.add_argument("--resume", action="store_true", help="Save and resume the scoped workspace conversation (requires --agent)")
+    parser.add_argument("--new-session", action="store_true", help="Start a fresh resumable conversation instead of the saved one (requires --resume)")
     parser.add_argument("--network-host", choices=DEVELOPMENT_NETWORK_HOSTS, action="append", default=[],
                         metavar="HOST", help="Allow a public development host through Codex's network proxy (repeatable, --agent required)")
     args = parser.parse_args()
@@ -793,6 +888,10 @@ def main():
         parser.error("--read-only requires --agent")
     if args.network_host and not args.agent:
         parser.error("--network-host requires --agent")
+    if args.resume and not args.agent:
+        parser.error("--resume requires --agent")
+    if args.new_session and not args.resume:
+        parser.error("--new-session requires --resume")
     if not sys.stdin.isatty():
         parser.error("The reviewed exchange requires an interactive local terminal")
     try:
@@ -801,11 +900,13 @@ def main():
             raise BotCheckError("Select a local directory")
         token = read_bot_token()
         with BindingStore.default() as store:
-            asyncio.run(run_reviewed_conversation(token, workspace, args.turns, binding_store=store, re_pair=args.pair,
+            turns = args.turns if args.turns is not None else (20 if args.agent else 1)
+            asyncio.run(run_reviewed_conversation(token, workspace, turns, binding_store=store, re_pair=args.pair,
                                                 review_file_changes=args.review_file_changes, dialog_test=args.dialog_test,
                                                 chat_only=args.chat, workspace_agent=args.agent,
-                                                workspace_read_only=args.read_only, network_hosts=args.network_host))
-    except (OperatorStopped, OperatorFinished) as stopped:
+                                                workspace_read_only=args.read_only, network_hosts=args.network_host,
+                                                minutes=args.minutes, resume=args.resume, new_session=args.new_session))
+    except (OperatorStopped, OperatorFinished, SessionExpired) as stopped:
         print(str(stopped))
         return 0
     except (BotCheckError, BindingError, ProtocolError) as error:
