@@ -166,7 +166,7 @@ The model receives the actual incoming prompt and its existing conversation cont
 
 `--agent` uses the ordinary App Server turn, file and command interfaces in an explicitly selected local workspace. The default profile allows sandboxed writes inside the workspace and read-only access to the minimal runtime and protected workspace metadata. Command networking is disabled by default, with an opt-in proxy for selected public development hosts. External tools remain disabled. The child process keeps `on-request` approvals with the user reviewer. The bridge verifies the effective profile, local environment, absence of extra writable roots, and MCP inventory at startup. Telegram prompts and final answers flow automatically after local consent. The `--agent --read-only` variant retains the previous file-review workflow.
 
-The operator can create, edit, move and delete ordinary workspace files within the write sandbox. If Codex requests approval for an eligible addition or update, the bridge shows the complete preview and a one-time code to the operator in Telegram. A decision must come from the same paired operator after the preview message. `/approve CODE` forwards `accept` for that particular Codex request, and `/deny CODE` forwards cancellation. Both are scoped to that request and expire after 60 seconds. Approval requests for command escalations, broad grants, outside-workspace changes, protected metadata, deletes, moves and incomplete previews are denied. A simulated Telegram transport verified the positive file approval with the actual CLI in read-only mode. Live Telegram file approvals remain to be verified on the dedicated account.
+The operator can create, edit, move and delete ordinary workspace files within the write sandbox. If Codex requests approval for an eligible addition or update, the bridge shows the complete preview and a one-time code to the operator in Telegram. A decision must come from the same paired operator after the preview message. `/approve CODE` forwards `accept` for that particular Codex request, and `/deny CODE` forwards cancellation. Both are scoped to that request and expire after 60 seconds. Command approvals now use the one-time Telegram workflow described below. Broad grants and file-change approval requests involving outside-workspace changes, protected metadata, deletes, moves or incomplete previews are denied. A simulated Telegram transport verified the positive file approval with the actual CLI in read-only mode. Live Telegram file approvals remain to be verified on the dedicated account.
 
 ## Text and unsupported media
 
@@ -237,3 +237,92 @@ from whether subsequent Telegram delivery succeeds. Session completion,
 operator shutdown, expiry and processing failures produce a best-effort
 notification to the same verified private chat. A revoked or changed
 connection prevents notification delivery.
+
+
+## Pinned status panel
+
+In `--agent`, after startup consent and verified local thread startup, the
+bridge sends a single status message and pins it using the business connection.
+`/start` refreshes and re-pins that message; `/status` remains available for a
+separate status reply. The existing session controls and approval decisions
+continue to work. A pin failure is reported locally; the card continues to
+update, and the operator can pin it manually or retry with `/start`.
+
+The card displays the workspace, effective model, last reported token usage
+relative to the model context window, reported quota windows and their reset
+times, remaining local session time, completed replies, queue length and
+whether the agent is busy or waiting for approval. Unsupported or absent
+telemetry is presented as unavailable. The App Server's account quota read is
+optional, with a five-second timeout; a late response is ignored without
+affecting the conversation. Updates are coalesced and unchanged text is not
+sent again. Status edits made by the bound bot on its own message are filtered
+from the incoming-message change checks, with the original scope checks still
+applied to other messages.
+
+The panel identifier is stored in the encrypted binding before the pin
+request, and only that exact message is unpinned during session cleanup.
+The identifier is cleared after successful unpinning. The message is then
+marked as closed. The local agent also attempts cleanup on Ctrl+C, SIGTERM
+and SIGHUP after authorization. If forced process termination or a connection
+failure prevents cleanup, a subsequent authorized launch with the same binding
+reuses the saved message. No new business account permissions are required
+by the bridge; live pin and unpin compatibility with the dedicated account
+must be checked by the operator.
+
+
+## One-time command approvals in Telegram
+
+Workspace agent sessions relay native `item/commandExecution/requestApproval`
+requests to the paired Telegram operator. The message shows the complete
+escaped command, working directory, model-provided reason, additional
+permissions and network context. It states that approval may permit execution
+outside the sandbox. The command's working directory must resolve inside
+the selected workspace and its preview must fit completely in the message.
+Credential-containing or incomplete previews are cancelled and reported.
+
+A fresh `/approve CODE` after publication sends the native `accept` decision
+for that exact server request. `/deny CODE` sends `decline` where supported,
+so Codex can continue responding, otherwise it sends `cancel`. The bridge
+uses the server's advertised decisions. The code, bound chat and operator,
+preview message identifier, active thread and turn are checked. Stale,
+forwarded, unrelated and mismatched decisions cannot approve a request.
+`/stop`, `/quit`, expiry and connection failure cancel the pending operation
+or close its App Server process. One-time command approval follows the native
+Codex approval mechanism. Startup sandbox configuration continues to apply to
+ordinary command execution. Session caching can be selected explicitly with
+the inline button described below; persistent policy amendments are not
+selected.
+
+
+## Approval buttons and command presentation
+
+Approval requests now contain a native inline keyboard. The default actions
+are **Разрешить один раз** and **Отклонить**. Command approvals additionally
+offer **Разрешать в этой сессии** for ordinary command requests that allow
+one-time acceptance. This records the exact command, cwd, kind, environment,
+additional permissions and network approval context in memory. Matching later
+requests from the same active thread receive the native `accept` response.
+Changed permissions require a fresh decision. Closing the bridge, failure,
+a new dialogue or process restart clears these records. Mandatory fresh human
+decisions and file approvals retain one-time controls. No persistent execution
+policy is written.
+
+The installed Codex CLI advertised `accept`, a persistent execpolicy amendment,
+and `cancel` for `git init`, with no `acceptForSession` option. Session
+remembering in the bridge therefore sends only the advertised one-time decision
+on each matching request. The operator's session choice does not apply the
+proposed permanent rule.
+
+Commands use a literal Telegram `pre` entity with Bash highlighting. The
+working directory uses a `code` entity and the reason is shown separately.
+The full internal JSON preview is retained for validation; the ordinary
+command display uses human-readable labels.
+
+The polling subscription includes `callback_query`. A callback is accepted
+only from the authorized operator and chat, on the published message, with
+the current internal code and a fresh update identifier. Telegram's optional
+business connection and author fields must match when present. Callback
+acknowledgements dismiss the Telegram progress indicator. The original
+request is rechecked before a decision reaches Codex. Resolution, timeout,
+interruption and cleanup remove the keyboard from that exact message.
+Existing text decisions remain compatible with older clients.

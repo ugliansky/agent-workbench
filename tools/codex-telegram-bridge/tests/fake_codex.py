@@ -116,7 +116,7 @@ for line in sys.stdin:
         elif chat_only:
             metadata["environments"] = [{"id": "local"}] if os.environ.get("FAKE_CHAT_ENVIRONMENT") else []
         result = {
-            "thread": metadata,
+            "thread": metadata, "model": "synthetic-model",
             "cwd": workspace, "approvalPolicy": "on-request",
             "approvalsReviewer": os.environ.get("FAKE_REVIEWER", "user"),
             "sandbox": {"type": os.environ.get("FAKE_SANDBOX", "readOnly"), "networkAccess": network["enabled"]},
@@ -129,6 +129,13 @@ for line in sys.stdin:
                                      "writableRoots": ["/other"] if os.environ.get("FAKE_EXTRA_WRITABLE_ROOT") else [],
                                      "networkAccess": network["enabled"], "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
         response(request, result)
+    elif method == "account/rateLimits/read":
+        assert workspace_agent and params is None
+        if os.environ.get("FAKE_SLOW_RATE_LIMITS"):
+            time.sleep(0.1)
+        response(request, {"rateLimits": {"limitId": "codex",
+            "primary": {"usedPercent": 25, "windowDurationMins": 300},
+            "secondary": {"usedPercent": 40, "windowDurationMins": 10080}}})
     elif method == "turn/start":
         assert set(params) == {"threadId", "input"} and params["threadId"] == thread_id
         turn_number += 1
@@ -140,12 +147,28 @@ for line in sys.stdin:
             # Match the live server's start acknowledgment before activation.
             time.sleep(0.1)
             event("turn/started", threadId=thread_id, turn={"id": str(turn_number), "status": "inProgress"})
+            if workspace_agent:
+                event("thread/tokenUsage/updated", threadId=thread_id, turnId=str(turn_number),
+                      tokenUsage={"modelContextWindow": 10000, "last": {"totalTokens": 2500}})
             event("turn/completed", threadId="unrelated", turn={"id": str(turn_number), "status": "completed"})
             event("turn/completed", threadId=thread_id, turn={"id": "stale", "status": "completed"})
             continue
         event("turn/started", threadId=thread_id, turn={"id": str(turn_number), "status": "inProgress"})
         item("agentMessage", id="progress", phase="commentary", text="Working")
         response(request, {"turn": {"id": str(turn_number)}})
+        if text in {"command-accept", "command-session", "command-deny", "command-stop", "command-expanded", "command-human"}:
+            approval = ("item/commandExecution/requestApproval",
+                        {"decision": {"command-accept": "accept", "command-session": "accept", "command-deny": "decline", "command-stop": "cancel", "command-expanded": "accept", "command-human": "accept"}[text]})
+            send({"method": approval[0], "id": "server-request", "params": {
+                "threadId": thread_id, "turnId": str(turn_number), "itemId": "command-test",
+                "command": "/bin/bash -c 'git init'", "cwd": workspace,
+                "kind": "humanCommand" if text == "command-human" else "command",
+                "additionalPermissions": {"network": {"enabled": True}} if text == "command-expanded" else None,
+                "reason": "Create a repository in the protected .git directory",
+                "availableDecisions": ["accept", "decline", "cancel"],
+                "proposedExecpolicyAmendment": ["git", "init"],
+            }})
+            continue
         if text in {"command", "command-detail", "file", "permission", "unknown"}:
             if text == "command-detail":
                 approval = ("item/commandExecution/requestApproval", {"decision": "cancel"})
@@ -194,10 +217,13 @@ for line in sys.stdin:
             assert request["error"]["code"] == -32601
         else:
             assert request["result"] == approval[1]
-        accepted = approval[1] == {"decision": "accept"}
+        accepted = approval[1] in ({"decision": "accept"}, {"decision": "acceptForSession"})
+        declined = approval[1] == {"decision": "decline"}
+        command = approval[0] == "item/commandExecution/requestApproval"
         approval = None
-        if accepted and workspace_agent:
-            item("agentMessage", id="answer", text="File review accepted.")
-        complete("completed" if accepted else "interrupted")
+        if workspace_agent and (accepted or declined):
+            answer = ("Command approved." if accepted else "Command declined.") if command else "File review accepted."
+            item("agentMessage", id="answer", text=answer)
+        complete("completed" if accepted or declined else "interrupted")
     else:
         raise AssertionError("Unexpected request")

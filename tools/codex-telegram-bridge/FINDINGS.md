@@ -207,3 +207,86 @@ recovery verification was performed with synthetic Telegram responses.
 
 The local suite passes 105 tests. Codex App Server configuration, sandbox
 profiles, and approval handling are retained.
+
+
+## Pinned status panel
+
+The installed Codex schema exposes the effective model on thread start and
+resume, `thread/tokenUsage/updated` with the last token usage and model context
+window, and the account rate-limit read and update notification. A real App
+Server launched in an isolated temporary workspace returned a model identifier
+and a weekly quota window through the read-only account metadata request,
+without performing a model turn. The panel displays actual reported windows
+and leaves unavailable fields blank until telemetry arrives.
+
+The fake App Server and synthetic Telegram transport exercise panel creation,
+pinning, `/start` refresh, context updates during a running turn, interruption
+with `/quit`, exact-message unpinning and closed-state editing. The tests also
+cover saved panel recovery, pin and unpin failures, cancellation while idle,
+ignoring only the bot's own status-message edits, and a delayed rate-limit
+response. The complete local suite passes 113 tests. Live Telegram pin and
+unpin delivery remain for the operator to confirm.
+
+
+## One-time command approvals
+
+Workspace agent command approval requests are now relayed to the paired
+Telegram chat. The bridge shows the complete escaped command context, checks
+the active thread, turn and working directory, and waits for a fresh operator
+decision after the preview. It returns `accept` for one execution, `decline`
+for refusal where the server supports it, and `cancel` on interruption or
+timeout. The existing per-request review code, 60-second timeout and identity
+checks are shared with file review. Persistent policy amendments and
+session-wide approval decisions are not used. See the
+[App Server approval protocol](https://developers.openai.com/codex/app-server/#approvals).
+
+A real Codex workspace agent in a disposable directory attempted `git init`,
+requested native approval for the protected Git metadata, received a one-time
+decision through synthetic Telegram transport, and created `.git/HEAD`.
+The turn completed and returned to idle. The synthetic reviewer approved only
+the expected `git init` command in that exact temporary directory. No real
+Telegram token or chat was used by this probe.
+
+The local suite passes 116 tests. New coverage checks the complete command
+preview, rejection of incomplete previews, decision freshness, unrelated
+senders and codes, approve and deny protocol decisions, cancellation with
+`/stop`, and review timeout. Live Telegram command approval delivery remains
+for the operator to verify.
+
+
+## Inline approval controls
+
+The operator selected approval caching until the end of the current Codex
+session. The initial implementation offered the session button only when the
+server explicitly advertised `acceptForSession`. The real `git init` request
+advertised `accept`, a persistent execpolicy amendment and `cancel`, so that
+condition hid the button.
+
+The bridge now keeps session approvals in memory for the exact command, cwd,
+environment and permission scope. It sends a native one-time `accept` for each
+matching request. Changed permissions, a mandatory fresh human request or a
+different command require another decision. Closing the bridge, failure,
+starting a new dialogue or restarting the process clears session approvals.
+The proposed persistent execpolicy amendment is not applied.
+
+Command approval cards show the command as a Bash code block, the working
+directory in monospace and the reason separately. Internal JSON remains
+available to the validation logic. Inline callback data carries the opaque
+review identifier, so no manual code entry is required.
+
+The 122-test suite passes. Fake App Server and Telegram transport tests cover
+button approval, refusal and session remembering, file buttons, removal of
+resolved keyboards, UTF-16 command entity contents, callback scope and
+freshness, refusal priority, exact command reuse, changed permission scope,
+clearing approvals on close, and rejection of session decisions for file
+requests. The existing text decision tests continue to pass. Actual Telegram
+callback delivery and button rendering remain for the operator to verify.
+
+
+A second real-Codex probe exercised the session button through a synthetic
+Telegram callback. The native git-init request omitted the session decision
+from its advertised options. The updated bridge showed the session button,
+accepted the callback from the bound operator, sent native one-time approval,
+created the temporary repository and retained one in-memory session approval.
+The model returned to idle. The temporary workspace was removed after the
+probe, and no real Telegram chat or token was used.

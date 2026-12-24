@@ -29,15 +29,17 @@ class BindingTests(unittest.TestCase):
                 # The previous on-disk binding format had no conversation field.
                 old = asdict(SAVED)
                 del old["conversation"]
+                del old["status_message_id"]
                 store.path.write_bytes(store._cipher.encrypt(json.dumps({"version": 1, **old}).encode()))
                 store.path.chmod(0o600)
                 self.assertEqual(store.load(), SAVED)
                 conversation = SavedConversation(str(workspace), False, ("github.com",), "synthetic-thread", True)
-                store.save(replace(SAVED, conversation=conversation).advance(8))
+                store.save(replace(SAVED, conversation=conversation, status_message_id=101).advance(8))
                 self.assertNotIn(b"synthetic-thread", store.path.read_bytes())
             with BindingStore(root / "state", root / "keys") as store:
                 saved = store.load()
                 self.assertEqual(saved.conversation, conversation)
+                self.assertEqual(saved.status_message_id, 101)
                 self.assertTrue(saved.conversation.pending)
                 self.assertTrue(saved.conversation.matches(workspace, False, ("github.com",)))
                 self.assertFalse(saved.conversation.matches(workspace, True, ("github.com",)))

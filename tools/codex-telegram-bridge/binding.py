@@ -45,13 +45,16 @@ class ChatBinding:
     operator_id: int
     last_message_id: int
     conversation: SavedConversation | None = None
+    status_message_id: int | None = None
 
     def __post_init__(self):
         if (not all(type(value) is int and value > 0 for value in (
                 self.bot_id, self.account_id, self.chat_id, self.operator_id, self.last_message_id))
                 or self.chat_id != self.operator_id or self.account_id == self.operator_id
                 or not isinstance(self.connection_id, str) or not 0 < len(self.connection_id) <= 512
-                or (self.conversation is not None and not isinstance(self.conversation, SavedConversation))):
+                or (self.conversation is not None and not isinstance(self.conversation, SavedConversation))
+                or (self.status_message_id is not None and (type(self.status_message_id) is not int
+                                                           or self.status_message_id <= 0))):
             raise BindingError("Invalid chat binding")
 
     def advance(self, message_id: int):

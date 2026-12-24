@@ -9,7 +9,7 @@ from typing import Callable, Protocol
 import unicodedata
 
 from app_server import AppServer, ProtocolError, WORKSPACE_PROFILE
-from approval_report import rejected_action_details
+from approval_report import command_review_preview, command_session_key, rejected_action_details
 from local_review import file_review_preview
 from state import SessionStore, StateError
 
@@ -24,12 +24,13 @@ class Message:
 
 
 @dataclass(frozen=True)
-class PendingFileReview:
+class PendingReview:
     request_id: int | str
     code: str
     item: dict
     params: dict
     preview: str
+    category: str = "file"
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,9 @@ class Bridge:
         if remote_review and not server.workspace_agent:
             raise ProtocolError("Chat file review requires the restricted workspace profile")
         self.thread_id = None
+        self.model = None
+        self.token_usage = None
+        self.rate_limits = None
         self.turn_id = None
         self.state = "new"
         self._seen = set()
@@ -87,6 +91,7 @@ class Bridge:
         self._file_items = {}
         self._approval_notices: list[ApprovalNotice] = []
         self._pending_review = None
+        self._session_command_approvals = set()
         self._review_timeout = None
         self._idle = asyncio.Event()
         self._idle.set()
@@ -136,6 +141,7 @@ class Bridge:
                     or Path(result["cwd"]).resolve() != self.server.workspace):
                 raise ProtocolError("Effective sandbox, approval reviewer or workspace is unsafe")
             self.thread_id = result["thread"]["id"]
+            self.model = result.get("model")
             if self.server.restricted:
                 environments = result["thread"].get("environments")
                 if self.server.workspace_agent:
@@ -155,6 +161,16 @@ class Bridge:
             self.state = "idle"
             self._event_task = asyncio.create_task(self._events())
             self.adapter.send("Session ready.")
+
+    async def read_rate_limits(self):
+        try:
+            result = await self.server.request("account/rateLimits/read", None)
+        except ProtocolError:
+            return
+        if isinstance(result, dict):
+            buckets = result.get("rateLimitsByLimitId")
+            snapshot = buckets.get("codex") if isinstance(buckets, dict) else None
+            self.rate_limits = snapshot if isinstance(snapshot, dict) else result.get("rateLimits")
 
     def _verify_thread(self, thread, expected_id, statuses):
         if (not thread.get("id") or (expected_id and thread["id"] != expected_id)
@@ -221,7 +237,7 @@ class Bridge:
 
     async def _stop(self):
         if self._pending_review is not None:
-            await self._resolve_review(False)
+            await self._resolve_review(False, cancel_turn=True)
             return
         if self.state == "starting":
             self._stop_pending = True
@@ -248,6 +264,7 @@ class Bridge:
         if self.state == "failed":
             return
         self.server.abort()
+        self._session_command_approvals.clear()
         self._clear_review()
         self.state = "failed"
         self._answers.clear()
@@ -271,6 +288,9 @@ class Bridge:
                                 details = event.get("details", "")
                             self._queue_approval_notice(event["category"], "declined", details)
                         continue
+                    if event["method"] == "item/commandExecution/requestApproval":
+                        await self._offer_command_review(event)
+                        continue
                     if event["method"] == "item/fileChange/requestApproval":
                         await self._offer_file_review(event)
                         continue
@@ -285,6 +305,22 @@ class Bridge:
             self._fail()
 
     async def _handle_event(self, event):
+        method = event["method"]
+        if method in {"thread/tokenUsage/updated", "account/rateLimits/updated", "model/rerouted"}:
+            params = event.get("params")
+            if not isinstance(params, dict):
+                return
+            if method == "account/rateLimits/updated":
+                snapshot = params.get("rateLimits")
+                if isinstance(snapshot, dict) and snapshot.get("limitId") in (None, "codex"):
+                    self.rate_limits = snapshot
+            elif params.get("threadId") == self.thread_id:
+                if method == "thread/tokenUsage/updated":
+                    self.token_usage = params.get("tokenUsage")
+                else:
+                    self.model = params.get("toModel")
+                    self.token_usage = None
+            return
         if self.state not in {"starting", "running", "stopping"}:
             return
         params = event["params"]
@@ -304,7 +340,7 @@ class Bridge:
             item = params["item"]
             if item["type"] == "fileChange":
                 self._file_items.pop(item["id"], None)
-                if self._pending_review is not None and self._pending_review.item["id"] == item["id"]:
+                if self._pending_review is not None and self._pending_review.item.get("id") == item["id"]:
                     self._clear_review(notify=True)
                 return
             if item.get("phase") == "commentary":
@@ -333,6 +369,29 @@ class Bridge:
             self.adapter.send(f"Turn {status}.")
             self._idle.set()
 
+    async def _offer_command_review(self, event):
+        params = event.get("params")
+        preview = command_review_preview(self.server.workspace, params)
+        if (not self.remote_review or self._pending_review is not None
+                or self.state not in {"starting", "running"} or preview is None
+                or params.get("threadId") != self.thread_id or params.get("turnId") != self.turn_id
+                or not isinstance(params.get("itemId"), str) or not params["itemId"]):
+            await self.server.reply_command_approval(event["id"], "cancel")
+            details = "Не удалось показать полный запрос для разового согласования."
+            if isinstance(params, dict) and (params.get("threadId"), params.get("turnId")) == (self.thread_id, self.turn_id):
+                details += "\n\n" + rejected_action_details("command", params)
+            self._queue_approval_notice("command", "declined", details)
+            return
+        if params.get("kind", "command") == "command" and command_session_key(params) in self._session_command_approvals:
+            await self.server.reply_command_approval(event["id"], "accept")
+            self._queue_approval_notice("command", "session_reused",
+                                       rejected_action_details("command", params))
+            return
+        code = secrets.token_hex(4)
+        self._pending_review = PendingReview(event["id"], code, {}, params, preview, "command")
+        self._review_timeout = asyncio.create_task(self._expire_review(code))
+        self._queue_approval_notice("command", "pending")
+
     async def _offer_file_review(self, event):
         params = event["params"]
         item = self._file_items.pop(params.get("itemId"), {})
@@ -351,7 +410,7 @@ class Bridge:
             self._queue_approval_notice("file", "declined", details)
             return
         code = secrets.token_hex(4)
-        self._pending_review = PendingFileReview(event["id"], code, item, params, preview)
+        self._pending_review = PendingReview(event["id"], code, item, params, preview)
         if self.local_review is not None:
             self.local_review(f"Local file review {code}\n{preview}\n"
                               f"/review-accept {code} or /review-cancel {code} (60 seconds)")
@@ -361,33 +420,49 @@ class Bridge:
 
     async def _expire_review(self, code):
         await asyncio.sleep(60)
-        await self.decide_local_file_review(code, accept=False)
+        await self.decide_local_file_review(code, accept=False, cancel_turn=True)
 
-    async def decide_local_file_review(self, code: str, *, accept: bool) -> bool:
+    async def decide_local_file_review(self, code: str, *, accept: bool, cancel_turn=False, for_session=False) -> bool:
         """Apply a one-time decision supplied by the session's configured reviewer."""
         async with self._lock:
             if (self._pending_review is None or self._pending_review.code != code
                     or self.state not in {"starting", "running"}):
                 return False
-            await self._resolve_review(accept is True)
+            if for_session and (not accept or not self.remote_review_allows_session):
+                return False
+            await self._resolve_review(accept is True, cancel_turn=cancel_turn, for_session=for_session)
             return True
 
-    async def _resolve_review(self, accept):
+    async def _resolve_review(self, accept, *, cancel_turn=False, for_session=False):
         review = self._pending_review
-        accept = accept and file_review_preview(self.server.workspace, review.params, review.item, remote=self.remote_review) == review.preview
+        if review.category == "command":
+            valid = command_review_preview(self.server.workspace, review.params) == review.preview
+            decisions = review.params.get("availableDecisions")
+            decline = "decline" if decisions is None or "decline" in decisions else "cancel"
+            decision = "accept" if accept and valid else ("cancel" if cancel_turn or not valid else decline)
+        else:
+            valid = file_review_preview(self.server.workspace, review.params, review.item, remote=self.remote_review) == review.preview
+            decision = "accept" if accept and valid else "cancel"
         self._clear_review()
-        if not accept:
+        if decision == "cancel":
             self.state = "stopping"
         try:
-            await self.server.reply_file_approval(review.request_id, accept)
-            self.adapter.send("File change approved locally." if accept else "File change cancelled locally.")
-            self._queue_approval_notice("file", "approved" if accept else "cancelled")
+            if review.category == "command":
+                await self.server.reply_command_approval(review.request_id, decision)
+                if for_session and decision == "accept":
+                    self._session_command_approvals.add(command_session_key(review.params))
+                self.adapter.send("Command approved." if decision == "accept" else "Command declined.")
+            else:
+                await self.server.reply_file_approval(review.request_id, decision == "accept")
+                self.adapter.send("File change approved locally." if decision == "accept" else "File change cancelled locally.")
+            outcome = "session" if for_session and decision == "accept" else ("approved" if decision == "accept" else "cancelled")
+            self._queue_approval_notice(review.category, outcome)
         except (ProtocolError, OSError):
             self._fail()
 
     def _clear_review(self, *, notify=False):
         if notify and self._pending_review is not None:
-            self._queue_approval_notice("file", "resolved")
+            self._queue_approval_notice(self._pending_review.category, "resolved")
         if self._review_timeout is not None and self._review_timeout is not asyncio.current_task():
             self._review_timeout.cancel()
         self._review_timeout = None
@@ -396,6 +471,14 @@ class Bridge:
     @property
     def has_pending_file_review(self):
         return self._pending_review is not None
+
+    @property
+    def remote_review_allows_session(self):
+        review = self._pending_review
+        return (self.remote_review and review is not None and review.category == "command"
+                and review.params.get("kind", "command") == "command"
+                and (review.params.get("availableDecisions") is None
+                     or "accept" in review.params["availableDecisions"]))
 
     @property
     def pending_remote_review(self):
@@ -419,6 +502,7 @@ class Bridge:
             raise ProtocolError("Session is not idle")
 
     async def close(self):
+        self._session_command_approvals.clear()
         if self._event_task is None:
             return
         try:

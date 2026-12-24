@@ -15,6 +15,7 @@ _CHAT_DISABLED_FEATURES = (
     "multi_agent_v2", "goals", "skill_mcp_dependency_install", "shell_snapshot",
     "shell_tool", "unified_exec", "remote_plugin", "in_app_local_automation",
 )
+_RATE_LIMIT_READ_TIMEOUT_SECONDS = 5
 WORKSPACE_PROFILE = "telegram_bridge_workspace"
 DEVELOPMENT_NETWORK_HOSTS = (
     "github.com", "api.github.com", "codeload.github.com", "raw.githubusercontent.com",
@@ -56,6 +57,7 @@ class AppServer:
         self._workspace_filesystem = None
         self.events = asyncio.Queue(maxsize=256)
         self._pending = {}
+        self._expired_rate_limit_reads = set()
         self._next_id = 0
         self._process = None
         self._reader = None
@@ -194,6 +196,16 @@ class AppServer:
         self._pending[request_id] = future
         try:
             await self._send({"id": request_id, "method": method, "params": params})
+            if method == "account/rateLimits/read":
+                # Status metadata is optional. A late reply must not break the
+                # authorized Codex thread or other pending protocol requests.
+                try:
+                    return await asyncio.wait_for(asyncio.shield(future), _RATE_LIMIT_READ_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
+                    if not future.done():
+                        self._expired_rate_limit_reads.add(request_id)
+                        future.cancel()
+                    raise
             return await asyncio.wait_for(future, 30)
         except (OSError, asyncio.TimeoutError):
             raise ProtocolError("App Server request failed") from None
@@ -226,16 +238,25 @@ class AppServer:
             raise ProtocolError("Local file review is unavailable")
         await self._send({"id": request_id, "result": {"decision": "accept" if accept else "cancel"}})
 
+    async def reply_command_approval(self, request_id, decision):
+        if not self.workspace_agent or self.failed or decision not in {"accept", "decline", "cancel"}:
+            raise ProtocolError("Command review is unavailable")
+        await self._send({"id": request_id, "result": {"decision": decision}})
+
     async def _read(self):
         try:
             while line := await self._process.stdout.readline():
                 message = json.loads(line)
                 if "method" in message and "id" in message:
-                    if self.review_file_changes and message["method"] == "item/fileChange/requestApproval":
+                    if ((self.review_file_changes and message["method"] == "item/fileChange/requestApproval")
+                            or (self.workspace_agent and message["method"] == "item/commandExecution/requestApproval")):
                         self.events.put_nowait(message)
                     else:
                         await self._reject_request(message)
                 elif "id" in message:
+                    if message["id"] in self._expired_rate_limit_reads:
+                        self._expired_rate_limit_reads.remove(message["id"])
+                        continue
                     future = self._pending.get(message["id"])
                     if future is None or future.done():
                         raise ProtocolError("Unexpected App Server response")
@@ -243,6 +264,9 @@ class AppServer:
                         future.set_exception(ProtocolError("App Server rejected request"))
                     else:
                         future.set_result(message["result"])
+                elif self.workspace_agent and message.get("method") in {
+                        "thread/tokenUsage/updated", "account/rateLimits/updated", "model/rerouted"}:
+                    self.events.put_nowait(message)
                 elif message.get("method") in {"turn/started", "turn/completed", "item/completed"}:
                     if message["method"] == "item/completed":
                         item_type = message["params"]["item"]["type"]

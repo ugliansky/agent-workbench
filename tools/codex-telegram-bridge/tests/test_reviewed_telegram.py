@@ -74,7 +74,8 @@ class ReviewedTelegramTests(unittest.TestCase):
                     thread_id = options["resume_id"] or f"synthetic-thread-{len(opened) + 1}"
                     opened.append((options["resume_id"], thread_id))
                     yield SimpleNamespace(thread_id=thread_id, state="idle", has_pending_file_review=False,
-                                          adapter=SimpleNamespace(messages=[]))
+                                          adapter=SimpleNamespace(messages=[]), model="synthetic-model",
+                                          token_usage=None, rate_limits=None, read_rate_limits=AsyncMock())
 
                 async def model(_token, bridge, _request, prompt, *_args, **_kwargs):
                     pending = store.load().conversation
@@ -93,6 +94,7 @@ class ReviewedTelegramTests(unittest.TestCase):
                           patch("reviewed_telegram._connection_status", return_value=status),
                           patch("reviewed_telegram._post", side_effect=post),
                           patch("reviewed_telegram.reviewed_session", side_effect=open_session),
+                          patch("reviewed_telegram.TelegramStatusPanel"),
                           patch("reviewed_telegram.run_monitored_prompt", side_effect=model),
                           patch("builtins.input", side_effect=["CONSENT"]) as inputs, patch("builtins.print")):
                         task = run_reviewed_conversation(TOKEN, workspace, 1, binding_store=store,

@@ -21,6 +21,7 @@ The workspace agent can resume its own saved Codex conversation and supports
 `/status` and `/new` in the paired Telegram chat. Automatic sessions now queue
 new messages while Codex is busy, split long formatted replies, retry temporary
 Telegram read failures, and report session completion or errors in the chat.
+Workspace agent sessions display a pinned status panel with live Codex metadata.
 
 ## Running the local prototype
 
@@ -258,6 +259,7 @@ behavior.
 The default workspace session limit is 20 completed replies and 60 minutes.
 Use `--turns` (1–50) and `--minutes` (1–120) to specify other limits. In Telegram:
 
+- `/start` refreshes and pins the session status panel.
 - `/status` reports the current agent state, reply count, time remaining, queue size and
   whether the context is saved, including during an active turn.
 - `/new` starts a new conversation in the same workspace, interrupting a current
@@ -265,6 +267,17 @@ Use `--turns` (1–50) and `--minutes` (1–120) to specify other limits. In Tel
   time and reply limits continue to apply.
 - `/stop` interrupts the current turn and clears queued messages. `/quit` ends
   the locally authorized session. `/new` also clears queued messages.
+
+The workspace agent automatically sends and pins one status message after
+local consent and successful thread startup. It edits that message to show
+the selected workspace, effective model, latest reported context usage,
+available Codex quota windows, session limits, queue size and agent state.
+Unknown telemetry is displayed as unavailable. `/start` refreshes the same
+panel if necessary. It does not start an agent outside the locally authorized
+session. `/quit`, expiry, normal completion and graceful local termination
+attempt to unpin that specific message and mark it as closed. If the process
+is forcibly killed or Telegram cannot be reached, the saved message identifier
+allows recovery on a later launch with the same binding.
 
 If the saved workspace or permissions differ, or a previous turn has no
 confirmed terminal event, use the local `--resume --new-session` option to
@@ -293,14 +306,33 @@ or quoted-message context. A message without text receives a fixed unsupported
 media reply while the session is waiting for input. This reply consumes no
 Codex turn. The bridge does not download media.
 
-For eligible file approval requests, Telegram shows the complete proposed
-changes and a short code. Send `/approve CODE` or `/deny CODE` within 60
-seconds. To require file review for edits, use `--agent --read-only`.
-`/stop` cancels the current turn and `/quit` ends the session. Command
-escalations and permission grants are denied and reported. The notice includes
-the scoped command, requested access and Codex's explanation when available.
-Common credential forms are redacted. File requests that cannot be shown
-completely in one Telegram message are cancelled.
+For eligible file and command approvals, Telegram shows an inline keyboard
+with **Разрешить один раз** and **Отклонить**. Command requests display the
+command in a literal code block, the working directory and the reason below
+it. Ordinary command requests also have **Разрешать в этой сессии**. This stores
+the exact command, working directory, environment and requested permission
+scope in memory until the local session ends. Later matching requests receive
+the native one-time `accept` decision automatically. A new dialogue or restart
+clears the stored approvals. For mandatory fresh human approval requests, only
+one-time decisions are offered. To require file review for edits, use
+`--agent --read-only`.
+
+Button presses must come from the bound operator on the exact approval
+message. The internal review identifier is embedded in the button. The
+existing `/approve CODE` and `/deny CODE` commands remain supported for older
+messages. Requests expire after 60 seconds and their buttons are cleared
+on resolution or session cleanup. Command refusal allows Codex to continue
+where the server supports `decline`. Expiry and `/stop` cancel the pending
+request and interrupt the turn. `/quit` ends the session.
+
+The working directory must resolve inside the selected workspace. Requests
+with incomplete, oversized or credential-containing previews are cancelled
+and reported. Session approval caching is used only after an explicit button
+press for the displayed command and permission scope. Persistent policy
+amendments are not selected.
+Separate broad permission grants retain their denial behavior.
+File requests that cannot be shown completely in one Telegram message are
+cancelled.
 
 ### Network access and output presentation
 
@@ -421,8 +453,10 @@ and applicable platform rules have been checked.
   reserved session or approval controls.
 - Use only preselected local workspaces and retain default sandbox restrictions.
   No direct remote shell interface or unattended privilege escalation.
-- Require explicit local approval for security-sensitive actions. A chat message
-  cannot disable safeguards or override approval requirements.
+- Require explicit per-request approval from the authorized reviewer for
+  commands requiring additional access. Workspace agent sessions use the paired
+  Telegram operator; supervised local modes use their existing local reviewer.
+  Approval expiry and session boundaries continue to apply.
 - Do not relay credentials, session tokens, raw logs, or unrelated files.
   Keep a clear stop control and fail closed on ambiguous identity or state.
 - Do not read other conversations or collect their history; do not connect real

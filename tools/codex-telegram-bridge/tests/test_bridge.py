@@ -16,7 +16,7 @@ from chat_automation import ChatAutomationMock, ChatScope, DirectBusinessMessage
 from state import SessionStore, StateError
 from check_telegram_bot import ConnectionStatus
 from binding import BindingStore, ChatBinding
-from reviewed_telegram import NewConversationRequested, OperatorStopped, reviewed_session, run_reviewed_conversation, run_reviewed_prompt, run_session_prompt, run_monitored_prompt
+from reviewed_telegram import SessionInbox, NewConversationRequested, OperatorFinished, OperatorStopped, reviewed_session, run_reviewed_conversation, run_reviewed_prompt, run_session_prompt, run_monitored_prompt
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -283,6 +283,114 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, ["Codex: ход остановлен, очередь очищена.", "Reply 2: after stop",
                                 "Сессия Codex завершена: достигнут лимит ответов."])
 
+    async def test_late_status_quota_response_does_not_break_codex_thread(self):
+        with (patch.dict(os.environ, {"FAKE_SLOW_RATE_LIMITS": "1"}),
+              patch("app_server._RATE_LIMIT_READ_TIMEOUT_SECONDS", 0.01)):
+            async with reviewed_session(self.workspace, workspace_agent=True) as bridge:
+                await bridge.read_rate_limits()
+                self.assertIsNone(bridge.rate_limits)
+                self.assertEqual(await run_session_prompt(bridge, "synthetic input", "1"), "Reply 1: synthetic input")
+                self.assertFalse(bridge.server.failed)
+
+    async def test_agent_status_panel_lifecycle_with_real_fake_server_and_quit(self):
+        def message(number, text):
+            return {"update_id": number, "business_message": {
+                "business_connection_id": "test-connection", "message_id": number, "date": 1001,
+                "from": {"id": 22, "is_bot": False}, "chat": {"id": 22, "type": "private"}, "text": text,
+            }}
+
+        initial = iter([[message(8, "/start")], [], [message(9, "hold")], []])
+        operations = []
+        quit_sent = False
+
+        def poll(*_args, **_kwargs):
+            nonlocal quit_sent
+            try:
+                return next(initial)
+            except StopIteration:
+                if not quit_sent and any(method == "editMessageText" and "контекст 25%" in payload["text"]
+                                         for method, payload in operations):
+                    quit_sent = True
+                    return [message(10, "/quit")]
+                return []
+
+        def post(_token, method, payload):
+            operations.append((method, payload))
+            if method == "pinChatMessage":
+                self.assertEqual(store.load().status_message_id, 101)
+                return True
+            if method == "unpinChatMessage":
+                self.assertEqual(payload["message_id"], 101)
+                return True
+            if method == "editMessageText":
+                return {**payload, "chat": {"id": 22}}
+            message_id = 101 if payload["text"].startswith("🟢 Codex") else 102
+            return {**payload, "chat": {"id": 22}, "message_id": message_id}
+
+        status = ConnectionStatus(True, True, ())
+        root = self.workspace.parent
+        with (BindingStore(root / "binding", root / "keys") as store,
+              patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+              patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+              patch("reviewed_telegram._discard_pending_updates", return_value=(7, 7)),
+              patch("reviewed_telegram._poll", side_effect=poll),
+              patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+              patch("reviewed_telegram._connection_status", return_value=status),
+              patch("reviewed_telegram._post", side_effect=post),
+              patch("reviewed_telegram._STOP_POLL_SECONDS", 0.05),
+              patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+            store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+            with self.assertRaises(OperatorFinished):
+                await asyncio.wait_for(run_reviewed_conversation("synthetic-token", self.workspace, 2,
+                                                                binding_store=store, workspace_agent=True), timeout=10)
+            self.assertIsNone(store.load().status_message_id)
+        methods = [method for method, _ in operations]
+        self.assertEqual(methods.count("pinChatMessage"), 2)
+        self.assertEqual(methods.count("unpinChatMessage"), 1)
+        self.assertEqual(methods.count("sendMessage"), 2)
+        self.assertIn("synthetic-model", operations[0][1]["text"])
+        self.assertIn("Лимит 5ч", operations[0][1]["text"])
+        self.assertEqual(operations[-1][1]["text"], "⚪ Codex · Сессия завершена.")
+
+    async def test_cancelled_idle_agent_unpins_status_panel(self):
+        operations = []
+        polling = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        status = ConnectionStatus(True, True, ())
+
+        def poll(*_args, **_kwargs):
+            loop.call_soon_threadsafe(polling.set)
+            return []
+
+        def post(_token, method, payload):
+            operations.append((method, payload))
+            if method in {"pinChatMessage", "unpinChatMessage"}:
+                return True
+            return {**payload, "chat": {"id": 22}, "message_id": 101}
+
+        root = self.workspace.parent
+        with (BindingStore(root / "binding", root / "keys") as store,
+              patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+              patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+              patch("reviewed_telegram._discard_pending_updates", return_value=(7, 7)),
+              patch("reviewed_telegram._poll", side_effect=poll),
+              patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+              patch("reviewed_telegram._connection_status", return_value=status),
+              patch("reviewed_telegram._post", side_effect=post),
+              patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+            store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+            task = asyncio.create_task(run_reviewed_conversation("synthetic-token", self.workspace, 2,
+                                                                binding_store=store, workspace_agent=True))
+            try:
+                await asyncio.wait_for(polling.wait(), timeout=5)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertIsNone(store.load().status_message_id)
+        methods = [method for method, _ in operations]
+        self.assertEqual(methods, ["sendMessage", "pinChatMessage", "unpinChatMessage", "editMessageText"])
+
     async def test_bound_telegram_stop_interrupts_active_reviewed_turn(self):
         anchor = DirectBusinessMessage("test-connection", 22, 22, 1, 7, "CODEX REQUEST test hold")
         stop = {"update_id": 8, "business_message": {
@@ -340,6 +448,198 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SYNTHETIC FILE CONTENT", str(sent))
         self.assertTrue(all(item["chat_id"] == 22 for item in sent))
 
+    async def test_telegram_command_approval_accept_decline_and_stop(self):
+        anchor = DirectBusinessMessage("test-connection", 22, 22, 1, 7, "synthetic request")
+        for action in ("approve", "deny", "stop"):
+            with self.subTest(action=action):
+                updates, sent = [], []
+
+                def message(text, number, operator=22):
+                    return {"update_id": number, "business_message": {
+                        "business_connection_id": "test-connection", "message_id": number,
+                        "date": 1, "chat": {"id": operator, "type": "private"},
+                        "from": {"id": operator, "is_bot": False}, "text": text,
+                    }}
+
+                def poll(*_args, **_kwargs):
+                    result = updates.copy()
+                    updates.clear()
+                    return result
+
+                def send(_token, _method, payload):
+                    sent.append(payload["text"])
+                    code = re.search(r"cx:([0-9a-f]{8}):approve", str(payload.get("reply_markup", {})))
+                    if code:
+                        updates.extend([message(f"/approve {code[1]}", 8),
+                                        message(f"/approve {code[1]}", 12, operator=33),
+                                        message("/approve wrong", 13),
+                                        message("/stop" if action == "stop" else f"/{action} {code[1]}", 14)])
+                    return {**payload, "chat": {"id": 22}, "message_id": 10 + len(sent)}
+
+                async with reviewed_session(self.workspace, workspace_agent=True) as bridge:
+                    with (patch("reviewed_telegram._poll", side_effect=poll),
+                          patch("reviewed_telegram._connection_status", return_value=ConnectionStatus(True, True, ())),
+                          patch("reviewed_telegram._post", side_effect=send),
+                          patch("reviewed_telegram._STOP_POLL_SECONDS", 0.01)):
+                        prompt = {"approve": "command-accept", "deny": "command-deny", "stop": "command-stop"}[action]
+                        task = run_monitored_prompt("synthetic-token", bridge, anchor, prompt,
+                                                    time.monotonic() + 5, anchor, remote_review=True)
+                        if action == "stop":
+                            with self.assertRaises(OperatorStopped):
+                                await task
+                        else:
+                            self.assertEqual(await task, "Command approved." if action == "approve" else "Command declined.")
+                        self.assertEqual(bridge.state, "idle")
+                        self.assertIsNone(bridge.pending_remote_review)
+                self.assertIn("git init", sent[0])
+                self.assertIn(str(self.workspace), sent[0])
+                self.assertIn("вне песочницы", sent[0])
+                self.assertIn("разрешено один раз" if action == "approve" else "отклонено", sent[1])
+
+    async def test_command_inline_buttons_dispatch_native_decisions_and_clear_markup(self):
+        anchor = DirectBusinessMessage("test-connection", 22, 22, 1, 7, "synthetic request")
+        binding = ChatBinding(123, 11, "test-connection", 22, 22, 1)
+        for category, action in (("command", "approve"), ("command", "deny"), ("command", "session"),
+                                 ("file", "approve"), ("file", "deny")):
+            with self.subTest(category=category, action=action):
+                updates, operations = [], []
+
+                def poll(*_args, **_kwargs):
+                    result = updates.copy()
+                    updates.clear()
+                    return result
+
+                def post(_token, method, payload):
+                    operations.append((method, payload))
+                    if method == "sendChatAction" or method == "answerCallbackQuery":
+                        return True
+                    if method == "editMessageReplyMarkup":
+                        return {**payload, "chat": {"id": 22}}
+                    keyboard = payload.get("reply_markup", {}).get("inline_keyboard")
+                    if keyboard:
+                        data = next(button["callback_data"] for row in keyboard for button in row
+                                    if button["callback_data"].endswith(":" + action))
+                        updates.append({"update_id": 20, "callback_query": {
+                            "id": "synthetic-query", "from": {"id": 22, "is_bot": False},
+                            "message": {"business_connection_id": "test-connection", "message_id": 10,
+                                        "from": {"id": 11, "is_bot": False}, "sender_business_bot": {"id": 123},
+                                        "chat": {"id": 22, "type": "private"}},
+                            "data": data,
+                        }})
+                        command = next(entity for entity in payload["entities"] if entity["type"] == "pre")
+                        start = command["offset"] * 2
+                        end = start + command["length"] * 2
+                        rendered_command = payload["text"].encode("utf-16-le")[start:end].decode("utf-16-le")
+                        if category == "command":
+                            self.assertEqual(rendered_command, "/bin/bash -c 'git init'")
+                            self.assertNotIn('"command":', payload["text"])
+                        else:
+                            self.assertIn("SYNTHETIC FILE CONTENT", rendered_command)
+                            self.assertFalse(any(button["callback_data"].endswith(":session")
+                                                 for row in keyboard for button in row))
+                        self.assertNotIn("/approve", payload["text"])
+                    return {**payload, "chat": {"id": 22}, "message_id": 10}
+
+                async with reviewed_session(self.workspace, workspace_agent=True, workspace_read_only=category == "file") as bridge:
+                    with (patch("reviewed_telegram._poll", side_effect=poll),
+                          patch("reviewed_telegram._connection_status", return_value=ConnectionStatus(True, True, ())),
+                          patch("reviewed_telegram._connection_identity", return_value=(11, ConnectionStatus(True, True, ()))),
+                          patch("reviewed_telegram._post", side_effect=post),
+                          patch("reviewed_telegram._STOP_POLL_SECONDS", 0.01)):
+                        inbox = SessionInbox(binding, 7, time.monotonic() + 5)
+                        prompt = ({"approve": "command-accept", "deny": "command-deny", "session": "command-session"}[action]
+                                  if category == "command" else "review-accept" if action == "approve" else "review-cancel")
+                        task = run_monitored_prompt("synthetic-token", bridge, anchor, prompt,
+                                                    time.monotonic() + 5, anchor, remote_review=True,
+                                                    binding=binding, inbox=inbox)
+                        if category == "file" and action == "deny":
+                            with self.assertRaises(OperatorStopped):
+                                await task
+                        else:
+                            answer = await task
+                            expected = "File review accepted." if category == "file" else (
+                                "Command declined." if action == "deny" else "Command approved.")
+                            self.assertEqual(answer, expected)
+                        self.assertIsNone(inbox.active_approval)
+                        self.assertIsNone(bridge.pending_remote_review)
+                methods = [method for method, _ in operations]
+                self.assertIn("answerCallbackQuery", methods)
+                self.assertEqual(methods.count("editMessageReplyMarkup"), 1)
+                if action == "session":
+                    self.assertTrue(any("разрешение запомнено" in payload.get("text", "")
+                                        for _, payload in operations))
+
+    async def test_session_command_permission_reuses_exact_scope_and_is_cleared_on_close(self):
+        async with reviewed_session(self.workspace, workspace_agent=True) as bridge:
+            async def begin(prompt, message_id):
+                await bridge.receive(Message("local-reviewed-request", "operator", message_id,
+                                             "/prompt " + prompt, direct=True))
+                for _ in range(100):
+                    if bridge.pending_remote_review is not None or bridge.state == "idle":
+                        break
+                    await asyncio.sleep(0.01)
+
+            await begin("command-session", "1")
+            self.assertTrue(bridge.remote_review_allows_session)
+            code = bridge.pending_remote_review[0]
+            self.assertTrue(await bridge.decide_local_file_review(code, accept=True, for_session=True))
+            await bridge.wait_idle(timeout=5)
+            bridge.drain_approval_notices()
+
+            await begin("command-session", "2")
+            self.assertIsNone(bridge.pending_remote_review)
+            await bridge.wait_idle(timeout=5)
+            self.assertIn(ApprovalNotice("command", "session_reused").outcome,
+                          [notice.outcome for notice in bridge.drain_approval_notices()])
+
+            await begin("command-expanded", "3")
+            self.assertIsNotNone(bridge.pending_remote_review)
+            await bridge.decide_local_file_review(bridge.pending_remote_review[0], accept=True)
+            await bridge.wait_idle(timeout=5)
+
+            await begin("command-human", "4")
+            self.assertIsNotNone(bridge.pending_remote_review)
+            self.assertFalse(bridge.remote_review_allows_session)
+            await bridge.decide_local_file_review(bridge.pending_remote_review[0], accept=True)
+            await bridge.wait_idle(timeout=5)
+        self.assertEqual(bridge._session_command_approvals, set())
+
+        async with reviewed_session(self.workspace, workspace_agent=True) as fresh:
+            await fresh.receive(Message("local-reviewed-request", "operator", "1", "/prompt command-stop", direct=True))
+            for _ in range(100):
+                if fresh.pending_remote_review is not None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(fresh.pending_remote_review)
+            await fresh.decide_local_file_review(fresh.pending_remote_review[0], accept=False, cancel_turn=True)
+            await fresh.wait_idle(timeout=5)
+
+    async def test_session_decision_cannot_expand_a_file_approval(self):
+        async with reviewed_session(self.workspace, workspace_agent=True, workspace_read_only=True) as bridge:
+            await bridge.receive(Message("local-reviewed-request", "operator", "1", "/prompt review-cancel", direct=True))
+            for _ in range(100):
+                if bridge.pending_remote_review is not None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(bridge.pending_remote_review)
+            code = bridge.pending_remote_review[0]
+            self.assertFalse(await bridge.decide_local_file_review(code, accept=True, for_session=True))
+            self.assertIsNotNone(bridge.pending_remote_review)
+            self.assertTrue(await bridge.decide_local_file_review(code, accept=False))
+            await bridge.wait_idle(timeout=5)
+
+    async def test_command_review_timeout_cancels_pending_native_request(self):
+        async with reviewed_session(self.workspace, workspace_agent=True) as bridge:
+            async def expire_now(code):
+                await asyncio.sleep(0)
+                await bridge.decide_local_file_review(code, accept=False, cancel_turn=True)
+
+            with patch.object(bridge, "_expire_review", side_effect=expire_now):
+                await bridge.receive(Message("local-reviewed-request", "operator", "1", "/prompt command-stop", direct=True))
+                await bridge.wait_idle(timeout=5)
+            self.assertIsNone(bridge.pending_remote_review)
+            self.assertIn("Turn interrupted.", bridge.adapter.messages)
+
     async def test_workspace_file_review_accepts_fresh_decision_from_bound_chat(self):
         anchor = DirectBusinessMessage("test-connection", 22, 22, 1, 7, "synthetic request")
         for action in ("approve", "deny"):
@@ -360,7 +660,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
                 def send(_token, _method, payload):
                     sent.append(payload["text"])
-                    code = re.search(r"/approve ([0-9a-f]{8})", payload["text"])
+                    code = re.search(r"cx:([0-9a-f]{8}):approve", str(payload.get("reply_markup", {})))
                     if code:
                         pending.extend([decision(f"/approve {code[1]}", 9, 8),
                                         decision(f"/approve {code[1]}", 11, 9, operator=33),

@@ -1,5 +1,7 @@
 """Bounded, human-readable summaries of Codex approval requests."""
 
+import json
+from pathlib import Path
 import re
 import unicodedata
 
@@ -52,3 +54,41 @@ def rejected_action_details(category, params):
     if len(encoded) > 6000:
         return encoded[:5970].decode("utf-16-le", errors="ignore") + "… (сокращено)"
     return details
+
+
+def command_review_preview(workspace, params):
+    """Complete, escaped command context for a one-time native approval."""
+    if not isinstance(params, dict):
+        return None
+    command, cwd = params.get("command"), params.get("cwd")
+    if (not isinstance(command, str) or not command.strip()
+            or _safe_text(command, 3000) != command
+            or not isinstance(cwd, str) or not Path(cwd).is_absolute()
+            or params.get("kind", "command") not in {"command", "humanCommand"}):
+        return None
+    try:
+        if not Path(cwd).resolve(strict=True).is_relative_to(workspace):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    decisions = params.get("availableDecisions")
+    if decisions is not None and (not isinstance(decisions, list) or "accept" not in decisions or "cancel" not in decisions):
+        return None
+    context = {
+        "command": command, "cwd": cwd,
+        "reason": params.get("reason"),
+        "additionalPermissions": params.get("additionalPermissions"),
+        "networkApprovalContext": params.get("networkApprovalContext"),
+    }
+    text = json.dumps(context, ensure_ascii=False, indent=2)
+    if len(text.encode("utf-16-le")) > 6000 or _safe_text(text, len(text)) != text:
+        return None
+    return text
+
+
+def command_session_key(params):
+    """Identify the exact execution and permission scope the operator approved."""
+    return json.dumps({
+        key: params.get(key) for key in
+        ("command", "cwd", "kind", "environmentId", "additionalPermissions", "networkApprovalContext")
+    }, ensure_ascii=False, sort_keys=True)
