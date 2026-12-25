@@ -75,8 +75,10 @@ def status_text(workspace, bridge, deadline, completed, turns, queued, *, persis
                     pass
             windows.append(line)
     lines.extend(windows or ["Лимиты  —"])
-    remaining = max(0, int((deadline - time.monotonic() + 59) // 60))
-    lines.extend(["", f"Ответов {completed}/{turns} · Осталось {remaining} мин.",
+    remaining = None if deadline is None else max(0, int((deadline - time.monotonic() + 59) // 60))
+    time_status = "Время без лимита" if remaining is None else f"Осталось {remaining} мин."
+    reply_limit = "∞" if turns is None else turns
+    lines.extend(["", f"Ответов {completed}/{reply_limit} · {time_status}",
                   f"Очередь: {queued} · {'Контекст сохраняется' if persistent else 'Временный диалог'}",
                   f"Запуск: {started_at}"])
     return "\n".join(lines)

@@ -290,3 +290,42 @@ accepted the callback from the bound operator, sent native one-time approval,
 created the temporary repository and retained one in-memory session approval.
 The model returned to idle. The temporary workspace was removed after the
 probe, and no real Telegram chat or token was used.
+
+
+## Project launcher and system keyring
+
+The operator's desktop already had GNOME Keyring registered as
+`org.freedesktop.secrets` and the libsecret PyGObject bindings installed.
+The launcher uses those bindings directly. A real keyring store and lookup
+round trip succeeded with a unique synthetic credential; the synthetic item
+was removed immediately afterward. No operator bot token was used by that
+probe.
+
+The installer created `~/.local/bin/codex-tg` as a symlink to this checkout.
+Reinstallation is idempotent and help works through the installed command.
+The launcher defaults to the current workspace and persistent agent mode,
+retains separate project conversation records, and restores each project's
+model and permission choices. An explicit model selection reaches the native
+thread-start or thread-resume request.
+
+The local suite passes 129 tests. New coverage checks current-directory
+launch, saved settings, token replacement, metadata validation before storage,
+sanitized native keyring errors, migration of legacy binding data, preservation
+of multiple project records, and the complete fake App Server lifecycle when
+switching projects and resuming a selected thread with a different model.
+Live startup with the operator's token remains for the operator to verify.
+
+
+## Unlimited session mode
+
+The explicit `--unlimited` workspace-agent option uses no bridge session
+deadline or total-reply limit. It also removes the bridge's per-turn completion
+wait timeout in that mode, while request approval expiry and transport
+timeouts retain their existing behavior.
+
+The suite passes 132 tests. The unlimited integration test runs the fake
+App Server for 55 completed turns, verifies unlimited status output, and ends
+through the operator's `/quit` command with normal status-panel cleanup and
+a cleared persistent pending-turn marker. CLI tests reject conflicting time
+and reply limits. These are deterministic functional checks; no multi-day
+uptime test was performed.

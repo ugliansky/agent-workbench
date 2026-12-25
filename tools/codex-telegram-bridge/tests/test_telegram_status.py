@@ -34,6 +34,14 @@ class TelegramStatusTests(unittest.TestCase):
         self.assertIn("Контекст  —", text)
         self.assertIn("Лимиты  —", text)
 
+    def test_unlimited_status_has_no_session_deadline_or_reply_cap(self):
+        bridge = SimpleNamespace(state="idle", has_pending_file_review=False, model="synthetic-model",
+                                 token_usage=None, rate_limits=None)
+        text = status_text(Path("/tmp/example"), bridge, None, 1000, None, 0,
+                           persistent=True, started_at="12:30:45")
+        self.assertIn("Ответов 1000/∞", text)
+        self.assertIn("Время без лимита", text)
+
     def test_panel_edits_and_unpins_only_its_verified_message(self):
         saved = []
         calls = []

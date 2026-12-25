@@ -23,6 +23,75 @@ new messages while Codex is busy, split long formatted replies, retry temporary
 Telegram read failures, and report session completion or errors in the chat.
 Workspace agent sessions display a pinned status panel with live Codex metadata.
 
+## Launch from a project directory
+
+Install the launcher from the repository root.
+
+```sh
+tools/codex-telegram-bridge/install.sh
+```
+
+The installer creates `~/.local/bin/codex-tg` as a symlink to this checkout.
+Keep the checkout at its installed path. On Linux the launcher uses the
+system Python with `python3-gi`, `gir1.2-secret-1` and an available Secret
+Service such as GNOME Keyring, plus the Python dependencies listed below.
+These components were already available on the operator's computer.
+
+Start the workspace agent from a project directory.
+
+```sh
+cd ~/work/my-project
+codex-tg
+```
+
+The first launch asks for the Telegram bot token, verifies the bot and stores
+the token through libsecret in the system keyring. Later launches read that
+credential. Startup consent and the existing paired-chat verification apply
+to each session. To replace the saved token, run `codex-tg --set-token`.
+
+For an ongoing session without a bridge time or reply-count limit, use:
+
+```sh
+codex-tg --unlimited
+```
+
+The workspace agent then waits for Telegram requests until `/quit` or local
+shutdown. Both the pinned panel and `/status` show an unlimited session.
+This mode also allows a model turn to continue until its terminal event,
+without the normal bridge turn-wait timeout. Approval decisions still expire
+after 60 seconds, and network operations retain their transport timeouts.
+`--unlimited` is an explicit option for each launch and cannot be combined
+with `--turns` or `--minutes`. Session command approvals remain in memory
+until the bridge closes or a new dialogue is started.
+
+The computer and bridge process must stay running to receive messages.
+Sleep, shutdown, an unrecoverable connection error or termination of the
+process ends availability. A later launch with the same project resumes its
+saved conversation after startup consent.
+
+The current directory is the default workspace. An explicit path is also
+accepted as `codex-tg /path/to/project`. Each resolved workspace has its own
+saved Codex thread. The encrypted chat binding keeps the selected model and
+permission settings for each project, and the launcher restores them when
+they are omitted from the command line. Existing bindings are migrated
+automatically while retaining the previously selected conversation.
+
+Optional settings can be supplied on the command line.
+
+```sh
+codex-tg --model gpt-6.1-sol --network-host github.com
+codex-tg --turns 30 --minutes 90
+codex-tg --new-session --read-only --offline
+```
+
+A new project starts in the workspace-write sandbox with command networking
+disabled. `--new-session` creates a fresh thread for that project and uses
+the defaults plus explicitly supplied settings. Changing an existing thread's
+filesystem or network permissions requires `--new-session`. The model can
+be changed while continuing the same thread. An unfinished prior turn still
+requires an explicit new session for its project. `/quit` ends the current
+session and a later `codex-tg` launch in the same project resumes its context.
+
 ## Running the local prototype
 
 Requires Python 3.11+ on Linux and an authenticated Codex CLI. The prototype was
@@ -249,10 +318,11 @@ python3 -B reviewed_telegram.py "$workspace" --agent --resume --minutes 60 --tur
 ```
 
 Use the same workspace and permission options when relaunching with `--resume`.
-The first launch starts a resumable Codex conversation, and later launches
-continue it after startup consent. Codex stores the conversation in its normal
+Saved threads are selected separately for each resolved workspace.
+The first launch for a project starts a resumable Codex conversation, and later
+launches continue it after startup consent. Codex stores the conversation in its normal
 local history. The bridge stores only the thread identifier, selected workspace,
-permission scope and pending-turn state in the encrypted chat binding.
+permission scope and pending-turn state for each project in the encrypted chat binding.
 The ordinary `--agent` mode without `--resume` retains temporary conversation
 behavior.
 

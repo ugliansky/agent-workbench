@@ -283,6 +283,112 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, ["Codex: ход остановлен, очередь очищена.", "Reply 2: after stop",
                                 "Сессия Codex завершена: достигнут лимит ответов."])
 
+    async def test_unlimited_agent_passes_fifty_replies_and_quits_cleanly(self):
+        status = ConnectionStatus(True, True, ())
+        replies = []
+        issued = 0
+        control_stage = 0
+        status_sent = False
+
+        def message(number, text):
+            return {"update_id": number, "business_message": {
+                "business_connection_id": "test-connection", "message_id": number, "date": 1001,
+                "from": {"id": 22, "is_bot": False}, "chat": {"id": 22, "type": "private"}, "text": text,
+            }}
+
+        def poll(*_args, **_kwargs):
+            nonlocal issued, control_stage
+            if issued == len(replies) and issued < 55:
+                issued += 1
+                return [message(7 + issued, "question")]
+            if len(replies) == 55 and control_stage == 0:
+                control_stage = 1
+                return [message(63, "/status")]
+            if status_sent and control_stage == 1:
+                control_stage = 2
+                return [message(64, "/quit")]
+            return []
+
+        def post(_token, method, payload):
+            nonlocal status_sent
+            if method == "sendChatAction":
+                return True
+            if payload["text"].startswith("Reply "):
+                replies.append(payload["text"])
+            if "Ответов за эту сессию" in payload["text"]:
+                self.assertIn("55/∞", payload["text"])
+                self.assertIn("без лимита", payload["text"])
+                status_sent = True
+            return {**payload, "chat": {"id": 22}, "message_id": 100 + len(replies)}
+
+        root = self.workspace.parent
+        with (BindingStore(root / "binding", root / "keys") as store,
+              patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+              patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+              patch("reviewed_telegram._discard_pending_updates", return_value=(7, 7)),
+              patch("reviewed_telegram._poll", side_effect=poll),
+              patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+              patch("reviewed_telegram._connection_status", return_value=status),
+              patch("reviewed_telegram._post", side_effect=post),
+              patch("reviewed_telegram.TelegramStatusPanel") as panel,
+              patch("reviewed_telegram.run_session_prompt", wraps=run_session_prompt) as prompt,
+              patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+            store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+            with self.assertRaises(OperatorFinished):
+                await asyncio.wait_for(run_reviewed_conversation("synthetic-token", self.workspace, 20,
+                                                                binding_store=store, workspace_agent=True,
+                                                                resume=True, unlimited=True), timeout=15)
+            self.assertEqual(len(replies), 55)
+            self.assertTrue(status_sent)
+            self.assertEqual(store.load().last_message_id, 63)
+            self.assertFalse(store.load().conversation.pending)
+            self.assertTrue(all(call.kwargs["timeout"] is None for call in prompt.await_args_list))
+            panel.return_value.close.assert_called_once()
+
+    async def test_project_conversations_resume_their_own_thread_with_selected_model(self):
+        root = self.workspace.parent
+        second = root / "second-project"
+        second.mkdir()
+        status = ConnectionStatus(True, True, ())
+        with BindingStore(root / "binding", root / "keys") as store:
+            store.save(ChatBinding(123, 11, "test-connection", 22, 22, 7))
+            for number, workspace, thread_id, resuming, model in (
+                    (8, self.workspace, "first-thread", False, "model-one"),
+                    (9, second, "second-thread", False, "model-two"),
+                    (10, self.workspace, "first-thread", True, "model-other")):
+                message = {"update_id": number, "business_message": {
+                    "business_connection_id": "test-connection", "message_id": number, "date": 1001,
+                    "from": {"id": 22, "is_bot": False}, "chat": {"id": 22, "type": "private"}, "text": "question",
+                }}
+                polls = iter([[message]])
+                sent = []
+
+                def post(_token, method, payload):
+                    if method == "sendChatAction":
+                        return True
+                    sent.append(payload["text"])
+                    return {**payload, "chat": {"id": 22}, "message_id": 100 + len(sent)}
+
+                with (self.subTest(workspace=workspace, model=model),
+                      patch.dict(os.environ, {"FAKE_THREAD_ID": thread_id, "FAKE_REQUIRE_RESUME": "1" if resuming else ""}),
+                      patch("reviewed_telegram.check_bot_identity", return_value=(123, "synthetic_bot", True)),
+                      patch("reviewed_telegram._request", side_effect=[{"url": ""}, []]),
+                      patch("reviewed_telegram._discard_pending_updates", return_value=(number - 1, number - 1)),
+                      patch("reviewed_telegram._poll", side_effect=lambda *args, **kwargs: next(polls, [])),
+                      patch("reviewed_telegram._connection_identity", return_value=(11, status)),
+                      patch("reviewed_telegram._connection_status", return_value=status),
+                      patch("reviewed_telegram._post", side_effect=post),
+                      patch("reviewed_telegram.TelegramStatusPanel"),
+                      patch("builtins.input", return_value="CONSENT"), patch("builtins.print")):
+                    await run_reviewed_conversation("synthetic-token", workspace, 1, binding_store=store,
+                                                    workspace_agent=True, resume=True, model=model)
+                    saved = store.load().conversation_for(workspace)
+                    self.assertEqual(saved.thread_id, thread_id)
+                    self.assertEqual(saved.model, model)
+                    self.assertFalse(saved.pending)
+                    self.assertIn("Reply 1: question", sent)
+            self.assertEqual(store.load().conversation_for(second).thread_id, "second-thread")
+
     async def test_late_status_quota_response_does_not_break_codex_thread(self):
         with (patch.dict(os.environ, {"FAKE_SLOW_RATE_LIMITS": "1"}),
               patch("app_server._RATE_LIMIT_READ_TIMEOUT_SECONDS", 0.01)):

@@ -30,6 +30,7 @@ class BindingTests(unittest.TestCase):
                 old = asdict(SAVED)
                 del old["conversation"]
                 del old["status_message_id"]
+                del old["conversations"]
                 store.path.write_bytes(store._cipher.encrypt(json.dumps({"version": 1, **old}).encode()))
                 store.path.chmod(0o600)
                 self.assertEqual(store.load(), SAVED)

@@ -1,6 +1,6 @@
 """Encrypted, locally controlled binding for one dedicated Telegram chat."""
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import fcntl
 import json
 import os
@@ -20,6 +20,7 @@ class SavedConversation:
     network_hosts: tuple[str, ...]
     thread_id: str | None = None
     pending: bool = False
+    model: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.workspace, str) or not Path(self.workspace).is_absolute()
@@ -28,12 +29,20 @@ class SavedConversation:
                 or any(not isinstance(host, str) or not host for host in self.network_hosts)
                 or tuple(sorted(set(self.network_hosts))) != self.network_hosts
                 or (self.thread_id is not None and (not isinstance(self.thread_id, str) or not 0 < len(self.thread_id) <= 256))
-                or (self.pending and self.thread_id is None)):
+                or (self.pending and self.thread_id is None)
+                or (self.model is not None and (not isinstance(self.model, str) or not 0 < len(self.model) <= 200
+                                               or not self.model.isprintable()))):
             raise BindingError("Invalid saved Codex conversation")
 
     def matches(self, workspace: Path, read_only: bool, network_hosts):
         return (self.workspace, self.read_only, self.network_hosts) == (
             str(workspace), read_only, tuple(sorted(set(network_hosts))))
+
+    @classmethod
+    def from_record(cls, record):
+        if not isinstance(record, dict) or not isinstance(record.get("network_hosts"), list):
+            raise BindingError("Invalid saved Codex conversation")
+        return cls(**{**record, "network_hosts": tuple(record["network_hosts"])})
 
 
 @dataclass(frozen=True)
@@ -46,6 +55,7 @@ class ChatBinding:
     last_message_id: int
     conversation: SavedConversation | None = None
     status_message_id: int | None = None
+    conversations: dict[str, SavedConversation] = field(default_factory=dict)
 
     def __post_init__(self):
         if (not all(type(value) is int and value > 0 for value in (
@@ -54,8 +64,23 @@ class ChatBinding:
                 or not isinstance(self.connection_id, str) or not 0 < len(self.connection_id) <= 512
                 or (self.conversation is not None and not isinstance(self.conversation, SavedConversation))
                 or (self.status_message_id is not None and (type(self.status_message_id) is not int
-                                                           or self.status_message_id <= 0))):
+                                                           or self.status_message_id <= 0))
+                or not isinstance(self.conversations, dict)
+                or any(not isinstance(value, SavedConversation) or key != value.workspace
+                       for key, value in self.conversations.items())):
             raise BindingError("Invalid chat binding")
+
+    def conversation_for(self, workspace: Path):
+        if self.conversation is not None and self.conversation.workspace == str(workspace):
+            return self.conversation
+        return self.conversations.get(str(workspace))
+
+    def with_conversation(self, conversation: SavedConversation):
+        conversations = dict(self.conversations)
+        if self.conversation is not None:
+            conversations[self.conversation.workspace] = self.conversation
+        conversations[conversation.workspace] = conversation
+        return replace(self, conversation=conversation, conversations=conversations)
 
     def advance(self, message_id: int):
         if type(message_id) is not int or message_id <= self.last_message_id:
@@ -152,24 +177,26 @@ class BindingStore:
 
         try:
             try:
-                encrypted = _read_private(self.path, 32768)
+                encrypted = _read_private(self.path, 1024 * 1024)
             except FileNotFoundError:
                 return None
             record = json.loads(self._cipher.decrypt(encrypted))
             if not isinstance(record, dict) or record.pop("version", None) != 1:
                 raise BindingError("Unsupported Telegram binding format")
             if record.get("conversation") is not None:
-                conversation = record["conversation"]
-                if not isinstance(conversation, dict) or not isinstance(conversation.get("network_hosts"), list):
-                    raise BindingError("Invalid saved Codex conversation")
-                conversation["network_hosts"] = tuple(conversation["network_hosts"])
-                record["conversation"] = SavedConversation(**conversation)
+                record["conversation"] = SavedConversation.from_record(record["conversation"])
+            conversations = record.get("conversations", {})
+            if not isinstance(conversations, dict):
+                raise BindingError("Invalid saved project conversations")
+            record["conversations"] = {key: SavedConversation.from_record(value) for key, value in conversations.items()}
             return ChatBinding(**record)
         except (OSError, InvalidToken, ValueError, TypeError):
             raise BindingError("Could not verify the saved Telegram binding") from None
 
     def save(self, binding: ChatBinding):
         encrypted = self._cipher.encrypt(json.dumps({"version": 1, **asdict(binding)}).encode())
+        if len(encrypted) > 1024 * 1024:
+            raise BindingError("Saved project conversations exceed the binding size limit")
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(prefix=".binding-", dir=self.state_dir, delete=False) as file:

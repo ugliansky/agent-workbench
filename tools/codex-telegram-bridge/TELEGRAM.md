@@ -326,3 +326,45 @@ acknowledgements dismiss the Telegram progress indicator. The original
 request is rechecked before a decision reaches Codex. Resolution, timeout,
 interruption and cleanup remove the keyboard from that exact message.
 Existing text decisions remain compatible with older clients.
+
+
+## Project launcher and system credential storage
+
+`install.sh` installs the `codex-tg` symlink in the user's executable directory.
+The launcher uses the system Python, the existing reviewed-conversation entry
+point, the current directory as workspace, and workspace agent and resume modes
+by default. The optional workspace argument selects another local project.
+The command-line model, filesystem mode, network hosts and session limits are
+shown before local session consent. For an existing project, omitted settings
+are restored from its saved conversation.
+
+Token storage uses libsecret through PyGObject and the desktop Secret Service.
+Only the application's schema and credential attributes are queried. Initial
+entry and explicit replacement verify the bot before updating the secret.
+A stored token is reused on subsequent launches. Native errors are converted
+to fixed messages and each native operation has a 60-second cancellation
+deadline. The system keyring may ask the operator to unlock it.
+See the [libsecret store documentation](https://gnome.pages.gitlab.gnome.org/libsecret/func.password_store_sync.html).
+
+The encrypted binding now retains a conversation map keyed by resolved workspace
+path. The previous single-conversation field remains readable and is included
+when saving a project's first map entry. Watermarks, account and operator scope,
+the process lock, pending-turn checks and status-card ownership remain shared
+by the dedicated chat. Resetting one project changes only its thread record.
+Model selection is passed to the native thread-start or thread-resume request.
+
+
+## Unlimited interactive workspace sessions
+
+`codex-tg --unlimited` and `reviewed_telegram.py WORKSPACE --agent --resume
+--unlimited` explicitly remove the bridge session duration and completed-reply
+limits. The mode is available for the workspace agent and rejects simultaneous
+`--turns` or `--minutes` options. Each launch selects it explicitly.
+
+The session deadline is represented as absent. The receive loop, scope checks,
+status messages, pinned card, live monitoring and terminal-event waiting handle
+that state. The model turn wait has no bridge deadline in this mode.
+`/stop`, `/new`, `/quit` and local shutdown continue to control the session.
+The 60-second approval decision timeout and bounded Telegram I/O retries still
+apply. Unrecoverable failures close the session and perform the existing
+cleanup. Availability depends on a running local computer and bridge process.

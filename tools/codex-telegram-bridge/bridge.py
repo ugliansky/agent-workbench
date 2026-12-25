@@ -96,7 +96,7 @@ class Bridge:
         self._idle = asyncio.Event()
         self._idle.set()
 
-    async def open(self, resume_id: str | None = None, *, ephemeral=False):
+    async def open(self, resume_id: str | None = None, *, ephemeral=False, model=None):
         async with self._lock:
             if self.state != "new":
                 raise ProtocolError("Session already opened")
@@ -108,6 +108,8 @@ class Bridge:
                     raise StateError("Requested thread does not match local state")
                 resume_id = bound_thread or resume_id
             params = {"cwd": str(self.server.workspace), "sandbox": "read-only"}
+            if model is not None:
+                params["model"] = model
             if ephemeral:
                 params["ephemeral"] = True
             if self.server.restricted:

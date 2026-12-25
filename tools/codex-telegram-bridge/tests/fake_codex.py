@@ -24,7 +24,7 @@ if os.environ.get("FAKE_NO_PROXY"):
 if os.environ.get("FAKE_EXTRA_NETWORK_DOMAIN"):
     network["domains"]["example.test"] = "allow"
 workspace = os.getcwd()
-thread_id = "test-thread"
+thread_id = os.environ.get("FAKE_THREAD_ID", "test-thread")
 turn_number = 0
 approval = None
 
@@ -95,6 +95,8 @@ for line in sys.stdin:
         if os.environ.get("FAKE_REQUIRE_RESUME"):
             assert method == "thread/resume"
         expected = {"cwd": workspace, "sandbox": "read-only"}
+        if "model" in params:
+            expected["model"] = params["model"]
         if params.get("ephemeral") is True:
             assert method == "thread/start"
             expected["ephemeral"] = True
@@ -116,7 +118,7 @@ for line in sys.stdin:
         elif chat_only:
             metadata["environments"] = [{"id": "local"}] if os.environ.get("FAKE_CHAT_ENVIRONMENT") else []
         result = {
-            "thread": metadata, "model": "synthetic-model",
+            "thread": metadata, "model": params.get("model", "synthetic-model"),
             "cwd": workspace, "approvalPolicy": "on-request",
             "approvalsReviewer": os.environ.get("FAKE_REVIEWER", "user"),
             "sandbox": {"type": os.environ.get("FAKE_SANDBOX", "readOnly"), "networkAccess": network["enabled"]},
